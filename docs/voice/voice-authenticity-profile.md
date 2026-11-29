@@ -479,8 +479,7 @@ attach evidence to it.
 
 1. **[RESOLVED] The generator emits slop this profile bans.** `tools/content_engine.py:640`, `:1112`, and `:454` have been refactored to compose dynamic, concrete paragraphs that avoid all banned terms.
 2. **[RESOLVED] `_RECRUITER_SYSTEM_PROMPT` is a separate voice spec.** `get_recruiter_system_prompt()` now dynamically builds the system prompt using the centralized ATS rules (`banned_phrases` and `review_phrases`), ensuring alignment with this profile.
-3. **`curate_narratives.py` remains voice-blind.** Tier is length + STAR keywords + a metric
-   regex. Re-tiering 1,346 narratives is a Gate 3 change and out of scope here.
+3. **[PARTIALLY RESOLVED] `curate_narratives.py` now includes LLM voice scoring, but voice prompts remain duplicated in Python.** `pipeline/curate_narratives.py` no longer relies purely on length + STAR keywords + a metric regex: `_VOICE_SCORE_SYSTEM` (`pipeline/curate_narratives.py:81-110`) scores boundary narratives on 5 authenticity patterns (P1–P5), and `tools/check_voice_slop.py:54-96` (`_SLOP_JUDGE_SYSTEM`) runs a paragraph-level slop judge. Both prompts are hardcoded in Python separately from `config/llm-specs/agent-operating-spec.md` (`+JOB`); full re-tiering across all 1,346 narratives and prompt consolidation remain out of scope here.
 4. **[RESOLVED] `pipeline/audit_and_repair_database.py` instructs an LLM to use *"programme"***. This was fixed in commit `a7cbca0` (using Australian spelling 'program' in audit LLM prompt).
 5. **[RESOLVED] Spelling substitution could corrupt proper nouns.** *World Health Organization*
    becoming *World Health Organisation* is fixed: `terminology.proper_noun_exceptions`

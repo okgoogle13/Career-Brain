@@ -1478,8 +1478,8 @@ def generate_closing_paragraph(
     # are in scope here (no selected_roles in this function's signature).
     # Removed: "I am confident that" (review phrase), "I believe my combination"
     # (review phrase), "proven track record of delivering results" (banned phrase).
-    # See docs/voice/voice-authenticity-profile.md §Banned phrases + comms-hub-v2
-    # comms/voice-profile.md Formal category: "No apology openers".
+    # See docs/voice/voice-authenticity-profile.md §Banned phrases +
+    # config/llm-specs/agent-operating-spec.md (+JOB): direct opening, no apology openers.
     if config.employer_type == EmployerType.GOVERNMENT:
         return (
             f"The selection criteria are directly addressed by the {domain_phrase} "
