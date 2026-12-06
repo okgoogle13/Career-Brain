@@ -90,7 +90,7 @@ CLEAN = specific, evidenced, named — or a factual sentence (dates, titles, etc
 REVIEW = borderline — possibly legitimate, worth a human read
 SLOP = clearly generic, unfalsifiable, or template
 
-Be strict. A sentence about "400 client interviews at Diamond Valley Community
+Be strict. A sentence about "250 client interviews at Diamond Valley Community
 Support" is CLEAN. "I have extensive experience working with diverse clients"
 is SLOP.
 """
