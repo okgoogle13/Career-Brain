@@ -1,9 +1,63 @@
 {
   "_status": "DRAFT for user confirmation. Generated from the scratchpad parse; every 'note' is an open question.",
-  "_rules": "A parsed block maps to a role when its start date is in match_start_dates (start_date is implied), its company equals the role's company or is 'Unknown', and its title (letters and digits only, lowercased) equals one in match_titles (role is implied). A block with a known company and title 'Unknown' maps when exactly one role fits its company and start. Blocks matching none stay as parsed. Titles in exclude_titles are dropped.",
+  "_rules": "A parsed block maps to a role when its start date is in match_start_dates (start_date is implied), its company equals the role's company or is 'Unknown', and its title (letters and digits only, lowercased) equals one in match_titles (role is implied). A block with a known company and title 'Unknown' maps when exactly one role fits its company and start. Blocks matching none stay as parsed. Titles in exclude_titles are dropped. A block whose company, start_date and end_date equal an exclude_blocks entry (and, if the entry lists titles, whose title is one of them) is dropped before role matching.",
   "exclude_titles": [
     "Diploma of Community Services",
     "BSc Human Nutrition"
+  ],
+  "exclude_blocks": [
+    {
+      "company": "Royal Bank of Scotland",
+      "start_date": "Jan 2016",
+      "end_date": "Sep 2018",
+      "note": "Composite PM/SBA block (incl. 2 title-Unknown blocks); conflicts with QC1 A (RBS PM Apr 2015-Feb 2016, SBA ends Aug 2017)."
+    },
+    {
+      "company": "Coutts",
+      "start_date": "Feb 2018",
+      "end_date": "Sep 2018",
+      "note": "QC1 A: no Coutts role in 2018."
+    },
+    {
+      "company": "Coutts",
+      "start_date": "Feb 2018",
+      "end_date": "Present",
+      "note": "QC1 A: no Coutts role in 2018."
+    },
+    {
+      "company": "Coutts",
+      "start_date": "Jan 2016",
+      "end_date": "Sep 2019",
+      "titles": ["Senior Project Manager", "&"],
+      "note": "Post-Aug 2017 span; titles-scoped so Coutts Senior Business Analyst blocks with this span still map to Mar 2016-Aug 2017."
+    },
+    {
+      "company": "ITN",
+      "start_date": "Feb 2018",
+      "end_date": "Sep 2018",
+      "note": "QC1 A: ITN BA ended Mar 2015."
+    },
+    {
+      "company": "Unknown",
+      "start_date": "2018",
+      "end_date": "2019",
+      "titles": ["Senior Business Analyst"],
+      "note": "Year-only finance timeline variant; conflicts with QC1 A (SBA ends Aug 2017)."
+    },
+    {
+      "company": "Unknown",
+      "start_date": "May 2018",
+      "end_date": "Dec 2019",
+      "titles": ["Customer Service Consultant"],
+      "note": "Bank-branch role (ATM reconciliation); no finance role after Aug 2017."
+    },
+    {
+      "company": "Unknown",
+      "start_date": "May 2018",
+      "end_date": "Dec 2018",
+      "titles": ["Customer Service Consultant"],
+      "note": "Same bank-branch role; some resume variants end it Dec 2018."
+    }
   ],
   "roles": [
     {
@@ -25,7 +79,7 @@
         "Multicultural Practice Project Intern",
         "Internship – Refugee and Migrant Practice Team"
       ],
-      "note": "User-confirmed 2026-11-12 from HRVic resume: one headspace placement, Apr–Nov 2024."
+      "note": "User-confirmed 2026-11-12 from HRVic resume: one headspace placement, Apr–Nov 2024. Display name: headspace National."
     },
     {
       "company": "Unknown",
@@ -70,7 +124,7 @@
         "Thorne",
         "Rainbow Connection Delivery Volunteer"
       ],
-      "note": "Mar–Sep 2020 in ~53 sources, May–Dec 2020 in ~40; together only in the 2 'final_combined_resumes' compilation files. Confirm dates. Title per HRVic resume (2026-11-12)."
+      "note": "User-confirmed 2026-12-04 (Stage 2 Phase 1): Mar–Sep 2020. May–Dec 2020 (~40 sources) and 'one year' are not used. Title per HRVic resume (2026-11-12)."
     },
     {
       "company": "Thorne Harbour Health",
@@ -125,15 +179,6 @@
       "note": "Employer not stated."
     },
     {
-      "company": "Coutts",
-      "role": "Project Manager",
-      "start_date": "Feb 2018",
-      "end_date": "Sep 2018",
-      "match_start_dates": [],
-      "match_titles": [],
-      "note": "All 17 sources also list RBS Project Manager Jan 2016 – Sep 2018 (overlapping). 'ITN Business Analyst Feb–Sep 2018' (8 sources) is left unmapped — likely a mislabel."
-    },
-    {
       "company": "Unknown",
       "role": "Driver",
       "start_date": "Jan 2017",
@@ -144,65 +189,51 @@
     },
     {
       "company": "Royal Bank of Scotland",
-      "role": "Project Manager",
-      "start_date": "Jan 2016",
-      "end_date": "Sep 2018",
+      "role": "Senior Business Analyst",
+      "start_date": "Mar 2016",
+      "end_date": "Aug 2017",
       "match_start_dates": [
-        "2016"
+        "Jan 2016"
       ],
       "match_titles": [],
-      "note": "'2016–2017 Project Manager' (7 sources, year only, no employer) maps here — confirm."
-    },
-    {
-      "company": "Royal Bank of Scotland",
-      "role": "Senior Business Analyst",
-      "start_date": "Jan 2016",
-      "end_date": "Dec 2019",
-      "match_start_dates": [],
-      "match_titles": [],
-      "note": "Listed with Coutts Senior Business Analyst Jan 2016 only in the 2 'final_combined_resumes' compilation files (Coutts is part of the RBS group); may be the same job."
-    },
-    {
-      "company": "Coutts",
-      "role": "Senior Business Analyst",
-      "start_date": "Jan 2016",
-      "end_date": "Mar 2019",
-      "match_start_dates": [],
-      "match_titles": [],
-      "note": "End 'Mar 2019' (18 sources) vs 'Sep 2019' (Senior Project Manager variant, 3 — left unmapped)."
+      "note": "Later-resume variant of the QC1 A Coutts Senior Business Analyst role (Mar 2016–Aug 2017). Retained for RBS source-block mapping only; not a separate role. Do not treat as employment after August 2017."
     },
     {
       "company": "Coutts",
       "role": "Senior Business Analyst",
       "start_date": "Mar 2016",
       "end_date": "Aug 2017",
-      "match_start_dates": [],
+      "match_start_dates": [
+        "Jan 2016"
+      ],
       "match_titles": [],
-      "note": "All 4 sources also list the Jan 2016 Coutts role, so kept separate. Confirm."
+      "note": "User-confirmed 2026-12-04 (Stage 2 QC1 A, July 2018 CV timeline): Mar 2016 – Aug 2017. Jan 2016 kept as a match date so legacy Coutts Senior Business Analyst blocks clamp to Aug 2017; Coutts Project Manager (Feb–Sep 2018) left unmapped. Do not treat as employment after August 2017."
     },
     {
       "company": "Royal Bank of Scotland",
       "role": "Project Manager",
-      "start_date": "Jun 2014",
-      "end_date": "Dec 2015",
+      "start_date": "Apr 2015",
+      "end_date": "Feb 2016",
       "match_start_dates": [
-        "Apr 2015"
+        "Jun 2014"
       ],
-      "match_titles": [],
-      "note": "'Apr 2015 – Feb 2016' in 5 sources (3 without employer). Same dates as ITN Business Analyst — confirm both are real."
+      "match_titles": [
+        "Business Analyst"
+      ],
+      "note": "User-confirmed 2026-12-04 (Stage 2 QC1 A, July 2018 CV timeline): Apr 2015 – Feb 2016. Jun 2014 kept as a match date so blocks parsed under the old start still map; Jan 2016–Sep 2018 RBS Project Manager blocks excluded (composite with Coutts private-banking bullets). Do not treat as employment after August 2017."
     },
     {
       "company": "ITN",
       "role": "Business Analyst",
-      "start_date": "Jun 2014",
-      "end_date": "Dec 2015",
+      "start_date": "Jul 2014",
+      "end_date": "Mar 2015",
       "match_start_dates": [
         "Jan 2014",
-        "Jul 2014",
+        "Jun 2014",
         "2014"
       ],
       "match_titles": [],
-      "note": "Start Jun 2014 (27 sources), Jan 2014 (26), Jul 2014 (19, 15 without employer, ends Mar 2015). Together only in the 2 'final_combined_resumes' compilation files. Confirm dates."
+      "note": "User-confirmed 2026-12-04 (Stage 2 QC1 A, July 2018 CV timeline): Jul 2014 – Mar 2015. Jan 2014, Jun 2014 and 2014 kept as match dates so existing source blocks still map. Conditional pending pipeline validation."
     },
     {
       "company": "Unknown",
@@ -253,7 +284,7 @@
       "match_titles": [
         "Bank of the Future for Business Program"
       ],
-      "note": "Never listed in the same file as NAB Project Analyst (overlapping dates) — may be the NAB role reframed. 'Bank of the Future' (program name, 55 bullets) maps here."
+      "note": "Never listed in the same file as NAB Project Analyst (overlapping dates) — may be the NAB role reframed. 'Bank of the Future' (program name, 55 bullets) maps here. STAGE 2 REVIEW QUESTION: user confirms this is a broken reference to the NAB role; kept (not excluded) so all 78 audited bullets are preserved. Decide in Stage 2 how to merge it with NAB Project Analyst Jan 2011–Dec 2013 / NAB Subject Matter Expert Mar 2011."
     },
     {
       "company": "Unknown",
@@ -265,7 +296,7 @@
       "note": "4 sources; employer not stated."
     },
     {
-      "company": "Unknown",
+      "company": "NAB",
       "role": "Subject Matter Expert",
       "start_date": "Mar 2011",
       "end_date": "Dec 2011",

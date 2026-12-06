@@ -127,5 +127,133 @@ class NullOnFailureTests(unittest.TestCase):
         self.assertEqual(score, 5)
 
 
+class NarrativeExclusionTests(unittest.TestCase):
+    def test_excluded_narrative_needs_lineage_and_prefix(self):
+        import curate_narratives
+
+        entries = [{"source_lineage": "a.doc", "text_prefix": "03/06/2024"}]
+        self.assertTrue(curate_narratives.is_excluded_narrative(
+            {"source_lineage": "a.doc", "full_text": "03/06/2024\nDear X"}, entries))
+        self.assertFalse(curate_narratives.is_excluded_narrative(
+            {"source_lineage": "b.doc", "full_text": "03/06/2024\nDear X"}, entries))
+        self.assertFalse(curate_narratives.is_excluded_narrative(
+            {"source_lineage": "a.doc", "full_text": "Led a team of 5"}, entries))
+
+
+class AuditCarryOverTests(unittest.TestCase):
+    def _run(self, new_texts, old_bullets):
+        import inject_metrics
+
+        roles = [{"achievements": [{"raw_text": t} for t in new_texts]}]
+        result = inject_metrics.carry_over_audit_fields(roles, [{"achievements": old_bullets}])
+        return roles[0]["achievements"], result
+
+    def test_and_ampersand_fold_match_carries(self):
+        old = [{"raw_text": "Drafting and  finalisation of comms", "applied_fixes": ["llm_rewrite"],
+                "suggested_rewrite": "Drafted comms", "car_quality_score": 2}]
+        bullets, result = self._run(["Drafting & finalisation of comms"], old)
+        self.assertEqual(result, (1, 0, 0))
+        self.assertEqual(bullets[0]["suggested_rewrite"], "Drafted comms")
+        self.assertEqual(bullets[0]["applied_fixes"], ["llm_rewrite"])
+
+    def test_new_text_shorter_than_old_is_dropped(self):
+        old = [{"raw_text": "Assist manager with a portfolio of 100 small businesses in Carlton",
+                "car_quality_score": 2}]
+        bullets, result = self._run(["Assist manager with a portfolio of 100 small businesses in"], old)
+        self.assertEqual(result, (0, 0, 1))
+        self.assertNotIn("car_quality_score", bullets[0])
+
+    def test_prefix_carry_skips_rewrite_and_marks_stale(self):
+        old = [{"raw_text": "Lead BA for compliance project. Legislation facilitates",
+                "applied_fixes": ["llm_rewrite"], "suggested_rewrite": "Led BA work", "car_quality_score": 2,
+                "needs_review": False, "is_lived_experience": False}]
+        bullets, result = self._run(["Lead BA for compliance project. Legislation facilitates greater access"], old)
+        self.assertEqual(result, (0, 1, 0))
+        self.assertNotIn("suggested_rewrite", bullets[0])
+        self.assertEqual(bullets[0]["applied_fixes"], ["llm_rewrite", "audit_rewrite_stale"])
+        self.assertIs(bullets[0]["needs_review"], True)
+        self.assertEqual(bullets[0]["car_quality_score"], 2)
+        self.assertEqual(old[0]["applied_fixes"], ["llm_rewrite"])  # source list not mutated
+
+    def test_prefix_carry_without_rewrite_keeps_needs_review(self):
+        old = [{"raw_text": "Managed deployment schedule for", "car_quality_score": 3, "needs_review": False}]
+        bullets, result = self._run(["Managed deployment schedule for each business unit"], old)
+        self.assertEqual(result, (0, 1, 0))
+        self.assertIs(bullets[0]["needs_review"], False)
+        self.assertNotIn("audit_rewrite_stale", bullets[0]["applied_fixes"])
+
+    def test_prefix_carry_drops_archived_fragment_and_its_needs_review(self):
+        old = [{"raw_text": "I established collaborations with", "car_quality_score": 1,
+                "applied_fixes": ["flagged_bad_action_verb", "archived_fragment"], "needs_review": True}]
+        new = [{"raw_text": "I established collaborations with stakeholders and external organisations.",
+                "needs_review": False}]
+        import inject_metrics
+
+        roles = [{"achievements": new}]
+        result = inject_metrics.carry_over_audit_fields(roles, [{"achievements": old}])
+        self.assertEqual(result, (0, 1, 0))
+        self.assertEqual(new[0]["applied_fixes"], ["flagged_bad_action_verb"])
+        self.assertIs(new[0]["needs_review"], False)
+        self.assertEqual(old[0]["applied_fixes"], ["flagged_bad_action_verb", "archived_fragment"])
+
+    def test_exact_carry_keeps_archived_fragment(self):
+        old = [{"raw_text": "Drafting and finalisation of comms", "car_quality_score": 2,
+                "applied_fixes": ["archived_fragment"], "needs_review": True}]
+        bullets, result = self._run(["Drafting & finalisation of comms"], old)
+        self.assertEqual(result, (1, 0, 0))
+        self.assertEqual(bullets[0]["applied_fixes"], ["archived_fragment"])
+        self.assertIs(bullets[0]["needs_review"], True)
+
+    def test_prefix_carry_requires_same_source_lineage(self):
+        import inject_metrics
+
+        roles = [{"achievements": [{"raw_text": "Drafting of comms to bankers", "source_lineage": "b.pdf"}]}]
+        old = [{"raw_text": "Drafting of comms", "car_quality_score": 2, "source_lineage": "a.doc"}]
+        result = inject_metrics.carry_over_audit_fields(roles, [{"achievements": old}])
+        self.assertEqual(result, (0, 0, 1))
+        self.assertNotIn("car_quality_score", roles[0]["achievements"][0])
+
+    def test_prefix_needs_word_boundary(self):
+        old = [{"raw_text": "Managed deploy", "car_quality_score": 3}]
+        _, result = self._run(["Managed deployment schedule"], old)
+        self.assertEqual(result, (0, 0, 1))
+
+    def test_existing_audit_is_not_overwritten(self):
+        import inject_metrics
+
+        roles = [{"achievements": [{"raw_text": "Led workshops", "car_quality_score": 4}]}]
+        old = [{"raw_text": "Led workshops", "car_quality_score": 1, "suggested_rewrite": "x"}]
+        result = inject_metrics.carry_over_audit_fields(roles, [{"achievements": old}])
+        self.assertEqual(result, (0, 0, 0))
+        self.assertEqual(roles[0]["achievements"][0], {"raw_text": "Led workshops", "car_quality_score": 4})
+
+
+class BulletExtractionTests(unittest.TestCase):
+    def test_wrapped_bullet_is_joined(self):
+        import compile_brain
+
+        text = "• Lead BA for compliance project. Legislation facilitates\ngreater access to accounts\nfor EU residents\n• Next bullet here ok"
+        self.assertEqual(compile_brain.extract_bullet_blocks(text), [
+            "Lead BA for compliance project. Legislation facilitates greater access to accounts for EU residents",
+            "Next bullet here ok",
+        ])
+
+    def test_no_join_after_terminal_punctuation_or_blank_line(self):
+        import compile_brain
+
+        self.assertEqual(compile_brain.extract_bullet_blocks("• Completed the full report.\nlowercase line"),
+                         ["Completed the full report."])
+        self.assertEqual(compile_brain.extract_bullet_blocks("• Supported manager with a portfolio\n\nlowercase line"),
+                         ["Supported manager with a portfolio"])
+
+    def test_norm_folds_ampersand_and_matches_inject_metrics(self):
+        import compile_brain
+        import inject_metrics
+
+        for a, b in [("Drafting and  finalisation", "drafting & finalisation"), ("R&D", "r and d")]:
+            self.assertEqual(compile_brain._norm(a), compile_brain._norm(b))
+            self.assertEqual(compile_brain._norm(a), inject_metrics._fold(a))
+
+
 if __name__ == "__main__":
     unittest.main()

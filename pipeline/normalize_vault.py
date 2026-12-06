@@ -37,7 +37,11 @@ try:
 except ImportError:
     OLEFILE_AVAILABLE = False
 
+import shutil
 import subprocess
+import tempfile
+SOFFICE = shutil.which("soffice") or next(
+    (c for c in ["/Applications/LibreOffice.app/Contents/MacOS/soffice"] if Path(c).exists()), None)
 ANTIWORD = None
 for candidate in ["/opt/homebrew/bin/antiword", "/usr/local/bin/antiword"]:
     if Path(candidate).exists():
@@ -127,7 +131,7 @@ def extract_doc_ole(path: Path) -> str:
 def extract_doc(path: Path) -> str:
     """
     Primary .doc extractor: uses antiword (brew install antiword) for clean,
-    reliable Word97-2003 text extraction. Falls back to olefile byte parsing.
+    reliable Word97-2003 text extraction. Falls back to LibreOffice headless.
     """
     # 1. Try antiword (best quality)
     if ANTIWORD:
@@ -150,8 +154,23 @@ def extract_doc(path: Path) -> str:
         except OSError as e:
             log.warning(f"antiword failed on {path.name}: {e} (falling back to olefile)")
 
-    # 2. Fall back to olefile
-    return extract_doc_ole(path)
+    # 2. LibreOffice headless (keeps list bullets as '•'; antiword is no longer in Homebrew)
+    if SOFFICE:
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(
+                [SOFFICE, "--headless", "--convert-to", "txt:Text (encoded):UTF8", "--outdir", tmp, str(path)],
+                capture_output=True, timeout=120,
+            )
+            out = Path(tmp) / f"{path.stem}.txt"
+            if out.exists():
+                text = out.read_text(encoding="utf-8").lstrip("\ufeff").strip()
+                if len(text) > 20:
+                    return text
+        log.warning(f"soffice produced no text for {path.name}")
+
+    # 3. No usable extractor: olefile byte parsing emits binary as CJK text, so fail loudly
+    #    (normalize logs this to parsing_errors.log and skips the file).
+    raise RuntimeError(f"No .doc extractor produced text for {path.name}; install LibreOffice or antiword")
 
 
 def extract_pdf(path: Path) -> str:
@@ -179,7 +198,7 @@ def extract_text(path: Path) -> str:
 
 EXTRACTORS = {
     ".docx": extract_docx,
-    ".doc":  extract_doc,       # antiword primary, olefile fallback
+    ".doc":  extract_doc,       # antiword primary, LibreOffice fallback
     ".pdf":  extract_pdf,
     ".txt":  extract_text,
     ".md":   extract_text,

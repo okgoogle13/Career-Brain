@@ -176,6 +176,11 @@ def jaccard(text_a: str, text_b: str, n: int = 4) -> float:
         return 0.0
     return len(a & b) / len(a | b)
 
+def is_excluded_narrative(narrative: dict, entries: list[dict]) -> bool:
+    """True when an exclude_narratives entry matches the narrative's source_lineage and text start."""
+    return any(narrative.get("source_lineage") == e["source_lineage"]
+               and narrative.get("full_text", "").startswith(e["text_prefix"]) for e in entries)
+
 # ─── Scoring ──────────────────────────────────────────────────────────────────
 
 def score_narrative(narrative: dict) -> tuple[int, list[str], int]:
@@ -273,7 +278,9 @@ def main():
 
     own = [n for n in narratives if own_re.search(n.get("source_lineage", ""))]
     log.info(f"  Dropped {len(narratives) - len(own)} narratives from non-own (reference/example) sources")
-    narratives = own
+    kept = [n for n in own if not is_excluded_narrative(n, cfg["exclude_narratives"])]
+    log.info(f"  Dropped {len(own) - len(kept)} narratives listed in exclude_narratives")
+    narratives = kept
 
     redacted_count = 0
     for n in narratives:

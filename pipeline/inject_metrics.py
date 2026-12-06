@@ -129,6 +129,76 @@ def _unmerged_audit_fields() -> int:
     return len(_audited_texts(ENRICHED) - _audited_texts(SOURCE))
 
 
+_AUDIT_FIELDS = ("is_lived_experience", "car_quality_score", "applied_fixes", "suggested_rewrite", "needs_review")
+
+
+def _fold(text: str) -> str:
+    """Case/whitespace-insensitive key that treats '&' and 'and' as equal."""
+    return " ".join(text.lower().replace("&", " and ").split())
+
+
+def _has_audit(bullet: dict) -> bool:
+    return bool(bullet.get("applied_fixes") or bullet.get("is_lived_experience") or bullet.get("car_quality_score"))
+
+
+def _prefix_key(key: str, candidates: dict[str, dict]) -> str | None:
+    """Longest candidate key that is an exact word-boundary prefix of key (a cut-off old bullet)."""
+    hits = [k for k in candidates if k and key.startswith(k + " ")]
+    return max(hits, key=len) if hits else None
+
+
+def carry_over_audit_fields(roles: list[dict], enriched_roles: list[dict]) -> tuple[int, int, int]:
+    """Copy audit fields from the old enriched file onto rebuilt bullets that compile_brain's
+    exact-text merge missed.
+
+    1. Exact: _fold(raw_text) equal ('and' == '&'); all audit fields carried.
+    2. Prefix: the old cut-off text, from the same source_lineage, is an exact prefix of the new
+       joined bullet. suggested_rewrite is not carried (it was written for the cut-off text);
+       if one existed, the bullet gets needs_review = True and 'audit_rewrite_stale' in applied_fixes.
+    Never overwrites a bullet that already has audit fields.
+    Returns (exact_carried, prefix_carried, dropped): dropped = audited enriched texts matched by neither.
+    """
+    audit_map: dict[str, dict] = {}
+    by_lineage: dict[str, dict[str, dict]] = {}  # source_lineage → fold key → audit fields
+    for role in enriched_roles:
+        for b in role.get("achievements", []):
+            if _has_audit(b):
+                key, fields = _fold(b.get("raw_text", "")), {f: b.get(f) for f in _AUDIT_FIELDS}
+                audit_map.setdefault(key, fields)
+                by_lineage.setdefault(b.get("source_lineage", ""), {}).setdefault(key, fields)
+    matched: set[str] = set()
+    exact = prefix = 0
+    for role in roles:
+        for b in role.get("achievements", []):
+            key = _fold(b.get("raw_text", ""))
+            candidates = by_lineage.get(b.get("source_lineage", ""), {})
+            src_key = key if key in audit_map else _prefix_key(key, candidates)
+            if src_key is None:
+                continue
+            matched.add(src_key)
+            if _has_audit(b):
+                continue
+            fields = dict(audit_map[src_key] if src_key == key else candidates[src_key])
+            if src_key != key:
+                stale = fields.pop("suggested_rewrite") is not None
+                fields["applied_fixes"] = list(fields.get("applied_fixes") or [])
+                # The joined bullet is the complete text, so the cut-off's fragment flag no longer
+                # applies; keep compile's needs_review rather than the one the fragment flag set.
+                if "archived_fragment" in fields["applied_fixes"]:
+                    fields["applied_fixes"].remove("archived_fragment")
+                    fields.pop("needs_review")
+                if stale:
+                    fields["needs_review"] = True
+                    fields["applied_fixes"].append("audit_rewrite_stale")
+                prefix += 1
+            else:
+                exact += 1
+            for field, val in fields.items():
+                if val is not None:
+                    b[field] = val
+    return exact, prefix, len(audit_map) - len(matched)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Metric injection pass (Phase 4)")
     parser.add_argument("--write", action="store_true",
@@ -157,6 +227,12 @@ def main():
 
     roles = data.get("roles", [])
 
+    if ENRICHED.exists():
+        enriched_roles = json.loads(ENRICHED.read_text(encoding="utf-8")).get("roles", [])
+        exact, prefix, dropped = carry_over_audit_fields(roles, enriched_roles)
+        log.info(f"  Audit carry-over from {ENRICHED.name}: {exact} exact, {prefix} prefix (joined bullets); "
+                 f"{dropped} audited texts have no match and would be dropped")
+
     # ── Pre-index: all bullets with hard metrics, indexed by fingerprint ──────
     # We'll use this for Pass 2 cross-source inference
     metric_rich_bullets: dict[str, list[dict]] = {}  # fingerprint → bullets w/ metrics
@@ -171,6 +247,7 @@ def main():
     p1_resolved    = 0
     p2_resolved    = 0
     p3_suggested   = 0
+    stale_kept     = 0  # needs_review kept: suggested_rewrite is stale
     manual_needed  = []
 
     for role in roles:
@@ -187,6 +264,10 @@ def main():
 
         for bullet in all_siblings:
             if not bullet.get("needs_review", False):
+                continue
+            # A stale rewrite needs human review; metric signals must not clear the flag.
+            if "audit_rewrite_stale" in (bullet.get("applied_fixes") or []):
+                stale_kept += 1
                 continue
 
             total_flagged += 1
@@ -257,6 +338,7 @@ def main():
     log.info(f"  Pass 2 auto-resolved : {p2_resolved}  (cross-source similarity)")
     log.info(f"  Pass 3 suggestion    : {p3_suggested}  (sibling context — needs confirmation)")
     log.info(f"  Truly manual needed  : {len(manual_needed) - p3_suggested}  (no signal whatsoever)")
+    log.info(f"  Stale rewrite (kept) : {stale_kept}  (needs_review held; not metric-scanned)")
     log.info(f"  In manual targets    : {len(manual_needed)}  (P3 suggestions + truly manual)")
     log.info(f"{'─'*60}")
 

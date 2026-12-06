@@ -1,4 +1,11 @@
 {
+  "exclude_narratives": [
+    {
+      "source_lineage": "20240603 Cover Letter Launch IAPv2.doc",
+      "text_prefix": "03/06/2024",
+      "note": "Whole cover letter with a recipient header, not a career narrative."
+    }
+  ],
   "own_source_patterns": [
     "Nishant",
     "Dougall",

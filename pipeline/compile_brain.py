@@ -401,22 +401,33 @@ def read_vault_file(path: Path) -> tuple[str, str, str]:
 def extract_bullet_blocks(text: str) -> list[str]:
     """
     Extract bullet point lines from resume-style text.
-    Handles •, -, *, ▪, numbers, and em-dash prefixed lines.
+    Handles •, -, *, ▪, numbers, and em-dash prefixed lines. A prefixed bullet that
+    wraps (no terminal punctuation, next line starts lowercase, '&' or '(') is joined
+    with its continuation lines; a blank line ends the bullet.
     """
     bullets = []
+    joinable = False  # last bullet was prefixed and may continue on the next line
     for line in text.splitlines():
         line = line.strip()
         if not line:
+            joinable = False
             continue
         # Match bullet prefixes
         if re.match(r"^[•\-\*▪◦‣➤►→]\s+.{10,}", line):
             bullets.append(re.sub(r"^[•\-\*▪◦‣➤►→]\s+", "", line).strip())
+            joinable = True
         elif re.match(r"^\d+\.\s+.{10,}", line):
             bullets.append(re.sub(r"^\d+\.\s+", "", line).strip())
+            joinable = True
+        elif joinable and re.match(r"^[a-z&(]", line) and not re.search(r"[.!?:;]$", bullets[-1]):
+            bullets[-1] = f"{bullets[-1]} {line}"
         # Capture un-prefixed lines that look like achievements (start with capital verb)
         elif re.match(r"^[A-Z][a-z]+ed|^[A-Z][a-z]+ed|^Managed|^Led|^Developed|^Delivered|^Coordinated|^Supported|^Facilitated|^Implemented|^Established|^Built|^Created|^Designed|^Conducted|^Provided|^Maintained", line):
+            joinable = False
             if len(line.split()) >= 5:
                 bullets.append(line.strip())
+        else:
+            joinable = False
     return bullets
 
 
@@ -619,7 +630,8 @@ _AUDIT_FIELDS = ("is_lived_experience", "car_quality_score", "applied_fixes", "s
 
 
 def _norm(text: str) -> str:
-    return re.sub(r"\s+", " ", text.lower().strip())
+    """Audit-merge key: case/whitespace-insensitive, '&' == 'and'. Must equal inject_metrics._fold."""
+    return " ".join(text.lower().replace("&", " and ").split())
 
 
 def _load_bullet_audit_map(enriched_path: Path) -> dict[str, dict]:
@@ -681,8 +693,18 @@ def _merge_narrative_audit(narratives_db: "NarrativesDB", audit_map: dict) -> in
 # ════════════════════════════════════════════════════════════════════════════
 
 _ROLES_PATH = BASE / "config" / "career_roles.json"
-CAREER_ROLES = json.loads(_ROLES_PATH.read_text(encoding="utf-8")) if _ROLES_PATH.exists() else {"exclude_titles": [], "roles": []}
+CAREER_ROLES = json.loads(_ROLES_PATH.read_text(encoding="utf-8")) if _ROLES_PATH.exists() else {"exclude_titles": [], "exclude_blocks": [], "roles": []}
 _EXCLUDED_TITLES = {_squish(t) for t in CAREER_ROLES["exclude_titles"]}
+
+
+def is_excluded_block(block: dict) -> bool:
+    """True when the block's company and start/end span (and title, if the entry lists titles) match exclude_blocks."""
+    for e in CAREER_ROLES.get("exclude_blocks", []):
+        if (block["company"], block["start_date"], block["end_date"]) != (e["company"], e["start_date"], e["end_date"]):
+            continue
+        if "titles" not in e or _squish(block["role"]) in {_squish(t) for t in e["titles"]}:
+            return True
+    return False
 
 
 def resolve_role(block: dict) -> Optional[dict]:
@@ -711,7 +733,7 @@ def compile_career_history(vault_files: list[Path]) -> CareerHistoryDB:
     job_map: dict[str, JobRecord] = {}
     # seen_bullets: fingerprint → set of normalized bullet texts (for exact-dup check)
     seen_bullets: dict[str, set] = {}
-    unmatched = excluded = 0
+    unmatched = excluded = excluded_spans = 0
 
     resume_files = [f for f in vault_files if f.stem.startswith("resumes__") or f.stem.startswith("cover_letters__resumes")]
 
@@ -733,6 +755,9 @@ def compile_career_history(vault_files: list[Path]) -> CareerHistoryDB:
             for block in role_blocks:
                 if _squish(block["role"]) in _EXCLUDED_TITLES:
                     excluded += 1
+                    continue
+                if is_excluded_block(block):
+                    excluded_spans += 1
                     continue
                 confirmed = resolve_role(block)
                 if not confirmed:
@@ -794,6 +819,8 @@ def compile_career_history(vault_files: list[Path]) -> CareerHistoryDB:
         log.warning(f"  {unmatched} role blocks not in config/career_roles.json; kept as parsed")
     if excluded:
         log.info(f"  {excluded} role blocks dropped by exclude_titles")
+    if excluded_spans:
+        log.info(f"  {excluded_spans} role blocks dropped by exclude_blocks")
     return db
 
 
