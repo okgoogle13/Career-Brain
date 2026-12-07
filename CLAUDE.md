@@ -13,11 +13,11 @@
 - Do not write, execute, modify, generate, commit, push, deploy, or call external services without explicit approval for the relevant step.
 - Approval of a written plan covers, within that plan's scope: local edits, tests, `--dry-run` runs, one focused commit per stage, and `git rm` of files the plan names.
 - Before script changes outside an approved plan: audit affected paths and proposed changes, then stop for approval.
-- Pipeline stages require separate approval until pipeline Stage A1 (timestamped backups, `--dry-run` defaults, append-only error log) is committed and verified; after that, an approved plan may run local stages end-to-end:
+- Stage A1 (`19cd2dc`) is complete for local, non-Hard-Gated steps. An approved plan may run those steps, but every action remains subordinate to the Hard Gates below; `organise_raw_docs.py --write`, LLM-backed `--write` runs, and non-`--dry-run` `generate_document.py` still require separate Hard-Gate approval.
   1. Phase 0–1: `organise_raw_docs.py`, `normalize_vault.py`
   2. Phase 2–4: `compile_brain.py`, `curate_narratives.py`, `inject_metrics.py`
-  3. Phase 5: `tools/generate_document.py`
-- Hard gates (approval every time, once per batch, plan approval never covers them): writes to `source_docs/` or `archive/`; live Gemini calls or Google Docs/Drive writes; tier changes in `config/ai_sharing_policy.json`; OAuth scopes or credentials; `git push`.
+  3. Phase 5: `tools/generate_document.py --dry-run`
+- Hard gates (approval every time, once per batch, plan approval never covers them): writes to `source_docs/` or `archive/`; live Gemini calls or Google Docs/Drive access (read or write); tier changes in `config/ai_sharing_policy.json`; OAuth scopes or credentials; `git push`.
 - “Run the pipeline” without an approved plan means audit first, never all phases autonomously.
 - Before generating or submitting application copy, review every banned-phrase, review-phrase, and overclaim warning; only spelling may be auto-corrected.
 
@@ -34,7 +34,7 @@
 - `processed/` and `database/` are generated outputs; do not edit them manually unless explicitly instructed.
 - `archive/` is legacy material; never re-ingest it without explicit instruction.
 - Never publish raw source documents, complete database engines, or full knowledge exports.
-- Approved AI targets (Gemini, Claude, OpenAI) operate under `config/ai_sharing_policy.json` (low-friction risk-tiered: user career material, application drafts, contact details, and professional lived-experience narratives are Green share-by-default without repeated gates; Amber task-scoped; Red strictly excluded); the canonical Career Brain database remains strictly local.
+- Approved AI targets (Gemini, Claude, OpenAI) operate under `config/ai_sharing_policy.json` (low-friction risk-tiered: user career material, application drafts, application contact details, and professional lived-experience narratives are Green share-by-default without repeated gates; Amber task-scoped; Red strictly excluded); the canonical Career Brain database remains strictly local.
 - Secrets are managed with 1Password CLI (`op`). Never write raw secret values to `.env`, logs, source, commits, or output.
 - Use `op run --env-file=".env" -- <command>` when approved runtime secrets are needed; `.env` must contain only `op://` references.
 
@@ -45,23 +45,34 @@
 - Three generated engines: `database/career_history_enriched.json`, `database/ksc_curated.json`, `database/skills_and_taxonomy.json`.
 - `source_lineage` is mandatory on every database node.
 - `needs_review` is pipeline-managed; never remove it manually.
-- `database/parsing_errors.log` must be empty after an approved pipeline run.
+- `database/parsing_errors.log` is truncated by `pipeline/normalize_vault.py` and appended by later phases as `### run_id=` blocks via `pipeline/engine_io.py` when errors occur; an approved run must add no new `### run_id=` error block (and leaves the log empty after a clean Phase 1 rebuild).
 - The corporate-to-community translation map is defined in `pipeline/compile_brain.py`.
+- CLI write and live-call contracts (Hard Gates apply whenever `source_docs/`, `archive/`, live Gemini, or Google Docs/Drive are touched):
+  - Always-write / no flag: `pipeline/normalize_vault.py` (writes `processed/`, truncates `database/parsing_errors.log`), `pipeline/compile_brain.py` (backs up and writes base `database/*.json`), `tools/compile_theme.py` (writes `templates/resume_*_v1.json`).
+  - Dry-run default (`--write` required): `pipeline/organise_raw_docs.py` and `pipeline/clean_knowledge_vault.py` (`--write` mutates `source_docs/` and `archive/`); `pipeline/curate_narratives.py` (dry-run skips writes and LLM; `--write` writes `ksc_curated*.json`/report and runs Gemini voice scoring if `GEMINI_API_KEY` is set); `pipeline/inject_metrics.py` (`--write` writes `career_history_enriched.json` and `metric_injection_targets.md`).
+  - `--dry-run` or `--write` required: `pipeline/audit_and_repair_database.py` (mutually exclusive; `--dry-run` skips LLM and engine/error-log writes, writing only `database/quality_audit_report_draft.md`; `--write` backs up and updates engines/report with Gemini enabled if `GEMINI_API_KEY` is set).
+  - Writes or calls live APIs unless `--dry-run`: `tools/generate_document.py` (live Google Docs/Drive + KSC Gemini unless `--dry-run`, which skips external calls and writes `database/dry_runs/doc_generation_report.json`), `tools/build_golden_master.py` (live Google Docs/Drive create/update unless `--dry-run`), `tools/export_clean_corpus.py` (writes scrubbed local bundles to `scratch/clean_corpus/` unless `--dry-run`).
+  - Live-only / no `--dry-run`: `tools/verify_golden_master.py` (Google Docs/Drive + PDF export), `tools/audit_doc_style.py` (Google Docs read), `tools/check_voice_slop.py` (live Gemini judge).
 
 ## Validation
 
-- After an approved pipeline-code change, run only the relevant checks; minimum pipeline validation is:
+- Default offline validation after an approved code change:
+  ```bash
+  .venv/bin/pytest tests/ -q
+  .venv/bin/python pipeline/query_brain.py --help
+  ```
+- For approved Phase 1–2 rebuild validation (always-write; mutates `processed/`, `database/parsing_errors.log`, and base `database/*.json`), also run:
   ```bash
   .venv/bin/python pipeline/normalize_vault.py
   .venv/bin/python pipeline/compile_brain.py
-  .venv/bin/python pipeline/query_brain.py --help
   ```
-- `.venv/bin/pytest tests/` — covers `tools/generate_document.py`, `tools/build_golden_master.py` and `tools/verify_golden_master.py` only; no pipeline/ tests exist.
-- For theme work, use the relevant validation or audit tool in `tools/`.
+- `.venv/bin/pytest tests/` (offline; network sockets blocked and API env vars blanked in `tests/conftest.py`) — covers `tools/generate_document.py`, `tools/content_engine.py`, `tools/build_golden_master.py` and `tools/verify_golden_master.py` (including theme-style checks), `tools/export_clean_corpus.py`, `tools/ai_policy.py`, `pipeline/engine_io.py`, and Phase 2–4 unit helpers in `pipeline/compile_brain.py`, `pipeline/curate_narratives.py`, and `pipeline/inject_metrics.py` (no Phase 0–1 or full end-to-end pipeline tests).
+- For theme work, separate offline checks (`tools/validate_templates_v2.py`, `tools/validate_template_spec.py`, `tools/theme_fingerprint.py`, `tools/build_golden_master.py --dry-run`) from Hard-Gated live Google Docs checks (`tools/build_golden_master.py`, `tools/verify_golden_master.py`, `tools/audit_doc_style.py`).
 - Never claim validation passed unless the command was run successfully and relevant output was checked.
 
 ## Change hygiene
 
 - Python: PEP 8, 4 spaces, `pathlib`, structured `logging`, type annotations for core models, and repository-root resolution via `Path(__file__).parent.parent`. Use `google-genai` (not legacy SDK).
+- Existing `.venv` uses `python3 -m venv` and `requirements.txt`; do not run `uv sync` or `uv add`.
 - Theme sources (`theme-*.json`) conform to `MASTER_SCHEMA_V2_3.json`; compiled templates validate against `schema_v2_0.json`.
 - If authorized to commit, use focused Conventional Commits: `feat:`, `fix:`, `chore:`, or `docs:`.
