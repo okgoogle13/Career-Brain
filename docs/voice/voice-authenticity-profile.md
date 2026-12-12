@@ -76,7 +76,7 @@ Counts are occurrences in Nishant's own 550 narratives.
 | Phrase | Count | Found in | Replace with |
 |---|---:|---|---|
 | `excel in roles` / `excel in this role` | 23 | THH Peer Worker CL; cohealth CL | Name the task: *"Most of my work is one-to-one intake with people in crisis."* |
-| `proven track record` | 5 | Master resume; TGD Peer Navigator | The record itself: *"Conducted over 400 client interviews between 2022 and 2024."* |
+| `proven track record` | 5 | Master resume; TGD Peer Navigator | The record itself: *"Conducted over 250 intake interviews between 2022 and 2024."* |
 | `strong communication skills` | 5 | PLC THH KSC | The communication act: *"Prepared meeting agendas, documented decisions and actions, presented to stakeholders."* |
 | `excellent communication skills` | 4 | headspace CL | As above |
 | `ideal candidate` | 4 | THH Peer Worker KSC | Delete. Never assert the conclusion the panel is paid to reach. |
@@ -274,11 +274,12 @@ safe. It also has one that drifts — and the drift is the kind of thing a refer
 
 | Claim | Occurrences | Role / period |
 |---|---:|---|
-| over 400 client interviews | 12 | Diamond Valley Community Support, 03/2022–10/2024 |
 | 100+ clients, sex-on-premises venue outreach | 2 | Thorne Harbour Health, 12/2018–11/2019 |
 | 30+ participants, peer support group | 2 | Thorne Harbour Health, 12/2019–11/2020 |
-| 20 former international students, focus groups | 2 | headspace National, 03/2024–10/2024 |
+| 20 former international students, focus groups | 2 | headspace National, 04/2024–11/2024 |
 | 50-page research findings report | 1 | headspace National |
+
+Not corpus-verified. User-confirmed 2026-12-04 (QC2 A): over 250 intake interviews, Diamond Valley Community Support, 03/2022–03/2024. Do not use ‘over 400’.
 
 **INFERRED PATTERN — the food-package drift.** One resume says *"Delivered over 1000 food
 packages"* (first person). Four other records say *"**Our team** delivered over 2000 packages to
@@ -330,11 +331,11 @@ corpus contained **270 US-spelling instances** — `centralized` ×39, `utilizin
 
 **Verified from the corpus — safe to claim:**
 
-- Community Support Worker, Diamond Valley Community Support (03/2022 – 10/2024)
+- Community Support Worker, Diamond Valley Community Support (03/2022 – 03/2024)
 - Peer Support Group Facilitator, Thorne Harbour Health (12/2019 – 11/2020)
 - Sex-on-premises Venue Outreach volunteer, Thorne Harbour Health (12/2018 – 11/2019)
 - COVID-19 food delivery volunteer, Positive Living Centre / THH (03/2020 – 09/2020)
-- Multicultural Practice Team intern, headspace National (03/2024 – 10/2024)
+- Multicultural Practice Team intern, headspace National (04/2024 – 11/2024)
 - Accredited **SMART Recovery Facilitator** (training completed)
 - Corporate: Senior Business Analyst / Junior Project Manager — Royal Bank of Scotland, Coutts & Co, NAB, ITN
 - Diploma of Community Services; Master of Finance; Bachelor of Business
@@ -404,7 +405,7 @@ Ranked by how rare they are in an applicant pool:
    *before* and alongside paid work — including through the pandemic.
 6. **Was a client of the service he then worked in.** Re-Wired Program participant → peer work
    via Re-Wired v2.0. Rare, and directly relevant to peer roles.
-7. **Consistent volumes across four years of documents.** 400+ interviews, 100+ outreach
+7. **Consistent volumes across four years of documents.** 100+ outreach
    clients, 30+ group participants, 20 focus group participants. They do not inflate over time.
 8. **Formal research output.** Thematic analysis and a 50-page findings report at headspace
    National, informing national resource design.
