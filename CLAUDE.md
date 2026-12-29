@@ -13,7 +13,7 @@
 - Do not write, execute, modify, generate, commit, push, deploy, or call external services without explicit approval for the relevant step.
 - Approval of a written plan covers, within that plan's scope: local edits, tests, `--dry-run` runs, one focused commit per stage, and `git rm` of files the plan names.
 - Before script changes outside an approved plan: audit affected paths and proposed changes, then stop for approval.
-- Stage A1 (`19cd2dc`) is complete for local, non-Hard-Gated steps. An approved plan may run those steps, but every action remains subordinate to the Hard Gates below; `organise_raw_docs.py --write`, LLM-backed `--write` runs, and non-`--dry-run` `generate_document.py` still require separate Hard-Gate approval.
+- An approved plan may run these local steps, but every action remains subordinate to the Hard Gates below; `organise_raw_docs.py --write`, LLM-backed `--write` runs, and non-`--dry-run` `generate_document.py` still require separate Hard-Gate approval.
   1. Phase 0–1: `organise_raw_docs.py`, `normalize_vault.py`
   2. Phase 2–4: `compile_brain.py`, `curate_narratives.py`, `inject_metrics.py`
   3. Phase 5: `tools/generate_document.py --dry-run`
@@ -66,7 +66,7 @@
   .venv/bin/python pipeline/normalize_vault.py
   .venv/bin/python pipeline/compile_brain.py
   ```
-- `.venv/bin/pytest tests/` (offline; network sockets blocked and API env vars blanked in `tests/conftest.py`) — covers `tools/generate_document.py`, `tools/content_engine.py`, `tools/build_golden_master.py` and `tools/verify_golden_master.py` (including theme-style checks), `tools/export_clean_corpus.py`, `tools/ai_policy.py`, `pipeline/engine_io.py`, and Phase 2–4 unit helpers in `pipeline/compile_brain.py`, `pipeline/curate_narratives.py`, and `pipeline/inject_metrics.py` (no Phase 0–1 or full end-to-end pipeline tests).
+- `.venv/bin/pytest tests/` (offline; network sockets blocked and API env vars blanked in `tests/conftest.py`) — covers `tools/generate_document.py`, `tools/content_engine.py`, `tools/build_golden_master.py` and `tools/verify_golden_master.py` (including theme-style checks), `tools/export_clean_corpus.py`, `tools/ai_policy.py`, `pipeline/engine_io.py`, and Phase 2–4 unit helpers in `pipeline/compile_brain.py`, `pipeline/curate_narratives.py`, and `pipeline/inject_metrics.py`, plus the `generate-fresh-ideas` skill checks in `tests/test_generate_fresh_ideas.py` (no Phase 0–1 or full end-to-end pipeline tests).
 - For theme work, separate offline checks (`tools/validate_templates_v2.py`, `tools/validate_template_spec.py`, `tools/theme_fingerprint.py`, `tools/build_golden_master.py --dry-run`) from Hard-Gated live Google Docs checks (`tools/build_golden_master.py`, `tools/verify_golden_master.py`, `tools/audit_doc_style.py`).
 - Never claim validation passed unless the command was run successfully and relevant output was checked.
 
