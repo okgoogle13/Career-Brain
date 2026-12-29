@@ -53,7 +53,7 @@
 
 - **Static historical corpus:** Clean/extract `processed/` once; future roles/stories go directly into canonical JSON banks.
 - **Day-to-day workflow:** Both interactive drafting (Claude Duet / Google AI Studio) and local `tools/generate_document.py` Google Docs export.
-- **GCP Credit:** **\$1,401.15** *"Trial credit for GenAI App Builder"* (100% remaining, valid until **9 June 2027**) — strictly for Vertex AI Agent Builder / Agent Search / Discovery Engine (`RankService.rank()`, `check_grounding()`, search), **not** unrestricted Gemini LLM spend.
+- **GCP Credit:** GenAI App Builder trial credit: `$1,401.15`, expiring `9 June 2027` (both user-reported; verify balance and expiry in the GCP console before Slice 2) — strictly for Vertex AI Agent Builder / Agent Search / Discovery Engine (`RankService.rank()`, `check_grounding()`, search), **not** unrestricted Gemini LLM spend.
 
 ---
 
