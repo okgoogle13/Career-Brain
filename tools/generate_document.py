@@ -59,6 +59,7 @@ from content_engine import (
     generate_bridge_paragraph,
     generate_closing_paragraph,
     generate_professional_summary,
+    has_history_disclosure,
     load_user_config,
     parse_criteria,
     score_ksc,
@@ -207,6 +208,19 @@ def load_json(path: Path, *, required: bool = True) -> dict[str, Any]:
     return data
 
 
+def _application_id(value: str) -> str:
+    """Lowercase an application ID and reject anything unsafe as a file name."""
+    value = value.strip().lower()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", value):
+        raise argparse.ArgumentTypeError("use letters, digits, '-' and '_' only")
+    return value
+
+
+def _ledger_path(application_id: str, dry_run: bool) -> Path:
+    root = BASE / load_policy()["story_rules"]["application_scope"]["ledger_root"]
+    return root / ("dry" if dry_run else "live") / f"{application_id}.json"
+
+
 def load_source_data(output_dir: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     history = load_json(output_dir / HISTORY_FILE)
     narratives = load_json(output_dir / NARRATIVES_FILE)
@@ -331,7 +345,7 @@ def _candidate_bullets(history: dict[str, Any]) -> list[str]:
                 or achievement.get("text")
                 or achievement.get("achievement")
             )
-            if text:
+            if text and not has_history_disclosure(text):
                 bullets.append(text)
     return bullets
 
@@ -848,6 +862,7 @@ def _build_ksc_values(
         trace,
         target_role=target,
         job_ad_text=config.job_ad_text or "",
+        application_story_ids=config.application_story_ids,
     )
     used_narratives: set[int] = set()
 
@@ -1448,6 +1463,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Build placeholder values and report without calling Google APIs.",
     )
     parser.add_argument(
+        "--application-id", type=_application_id, default=None,
+        help="Shared ID for all documents in one application. Without it, stories that need "
+             "cross-document checks are withheld.",
+    )
+    parser.add_argument(
         "--rosetta", action="store_true", default=True,
         help="Apply Rosetta Stone community translation to corporate-dense resume bullets.",
     )
@@ -1524,6 +1544,14 @@ def main(argv: list[str] | None = None) -> int:
                 # can correctly split numbered/bulleted inline strings
                 criteria_text = args.criteria.splitlines() or [args.criteria]
 
+        # Stories already used by other documents in this application
+        ledger_path = None
+        held_stories: set[str] | None = None
+        if args.application_id and load_policy()["story_rules"]["application_scope"]["enabled"]:
+            ledger_path = _ledger_path(args.application_id, args.dry_run)
+            held_stories = set(load_json(ledger_path, required=False).get("story_ids", []))
+        held_before = set(held_stories or ())
+
         # Build generation config
         gen_config = GenerationConfig(
             doc_type=DocumentType(args.doc_type),
@@ -1536,6 +1564,7 @@ def main(argv: list[str] | None = None) -> int:
             summary_override=args.summary,
             rosetta=args.rosetta,
             max_ksc_criteria=args.max_ksc_criteria,
+            application_story_ids=held_stories,
         )
 
 
@@ -1555,6 +1584,10 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.doc_type == "resume" and ("no_roles_selected" in all_warnings or "no_bullets_available" in all_warnings):
             raise DocumentGenerationError("No usable roles or bullets found for this target role.")
+
+        # Record stories before any document is created, so a failed write cannot leave one untracked.
+        if ledger_path is not None and held_stories != held_before:
+            write_report(ledger_path, {"application_id": args.application_id, "story_ids": sorted(held_stories)})
 
         # Execute or dry-run
         generated_doc_id = None
@@ -1630,6 +1663,7 @@ def main(argv: list[str] | None = None) -> int:
             status_conflicts=status_conflicts,
             non_dry_run_gate_cleared=gate_cleared,
         )
+        report["application_id"] = args.application_id
         report["llm_used"] = args.doc_type == "ksc" and not any(
             w.endswith("_llm_not_used") for w in all_warnings
         )

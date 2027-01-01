@@ -64,6 +64,8 @@ class GenerationConfig:
     summary_override: str | None = None
     rosetta: bool = True
     max_ksc_criteria: int = 6
+    # Bank stories already used in this application; updated in place. None = no application ID.
+    application_story_ids: set[str] | None = None
 
 
 
@@ -272,11 +274,31 @@ def _clean_text(value: Any) -> str:
     return " ".join(value.split())
 
 
+_HISTORY_DISCLOSURE_RE = re.compile(
+    r"\b(?:lived|living) experience\b|\bpersonal experience\b|\bqueer\b|\bmy own\b",
+    re.I,
+)
+
+
+def has_history_disclosure(text: str) -> bool:
+    """True when bullet text discloses personal lived experience or identity.
+
+    No disclosure guard can be enforced on a history bullet, so it is not emitted.
+    """
+    return bool(_HISTORY_DISCLOSURE_RE.search(text or ""))
+
+
 def _bullet_text(achievement: dict[str, Any]) -> str:
     """Extract the display text from an achievement node, preferring audit-improved text.
 
     Rewrites that are raw JSON or carry an unresolved [[...]] marker are ignored.
+    Bullets that disclose lived experience or identity return "" (not emitted).
     """
+    text = _bullet_text_raw(achievement)
+    return "" if has_history_disclosure(text) else text
+
+
+def _bullet_text_raw(achievement: dict[str, Any]) -> str:
     rewrite = _clean_text(achievement.get("suggested_rewrite"))
     if rewrite.startswith("{") or "[[" in rewrite:
         rewrite = ""
@@ -690,7 +712,8 @@ def generate_professional_summary(
 
     experience_span = ""
     if years:
-        span = max(years) - min(years)
+        # Year numbers can overstate real tenure by up to a year, so claim one less.
+        span = max(years) - min(years) - 1
         if span > 0:
             # Bare figure so callers can compose sentences without the
             # "Over with over N years" grammar collision.
@@ -1629,6 +1652,19 @@ def _story_metadata_tiebreak(
     return (tag_hits, meta_overlap)
 
 
+def _application_conflict(sid: str, held: set[str]) -> tuple[str, str] | None:
+    """Return (reason code, reason text) if adding ``sid`` to ``held`` breaks a cross-document rule."""
+    rules = load_policy()["story_rules"]["cross_document_rules"]
+    after = held | {sid}
+    for rule in rules["forbidden_pairs"]:
+        if sid in rule["ids"] and after.issuperset(rule["ids"]):
+            return "pairing_conflict", rule["reason"]
+    for rule in rules["max_per_application"]:
+        if sid in rule["ids"] and len(after & set(rule["ids"])) > rule["max"]:
+            return "max_per_application", rule["reason"]
+    return None
+
+
 def assign_bank_stories(
     criteria_texts: list[str],
     answer_bank: list[dict[str, Any]],
@@ -1649,13 +1685,18 @@ def assign_bank_stories(
       when enforceable disclosure guards hold for the criterion/role.
     - Enforces applicable flags on emitted text; skips stories whose guard fails or
       cannot be enforced.
-    - Never pairs ``S23`` with ``S7`` or ``S8`` across the application.
+    - Applies ``cross_document_rules`` against ``application_story_ids`` (stories held
+      by earlier documents) plus this call's picks, and adds the picks to that set.
+    - Without an application ID (None), withholds ``require_application_id_for`` stories.
     """
     picks: list[dict[str, Any] | None] = [None] * len(criteria_texts)
     rules = load_policy()["story_rules"]
-    forbidden_pairs = [
-        (str(a), str(b)) for a, b in rules.get("forbidden_pairs", [])
-    ]
+    scope = rules["application_scope"]
+    needs_application_id = set(
+        scope["require_application_id_for"]
+        if scope["enabled"] and scope["fail_closed_without_application_id"] and application_story_ids is None
+        else []
+    )
     any_tier2_allowed = any(
         _tier2_disclosure_allowed(text, target_role=target_role, job_ad_text=job_ad_text)
         for text in criteria_texts
@@ -1663,10 +1704,10 @@ def assign_bank_stories(
     pool: list[dict[str, Any]] = []
     skipped_seen: set[tuple[str, str]] = set()
 
-    def record_skip(sid: str, reason: str) -> None:
+    def record_skip(sid: str, reason: str, detail: str | None = None) -> None:
         if trace is not None and (sid, reason) not in skipped_seen:
             skipped_seen.add((sid, reason))
-            trace.stories_skipped.append({"id": sid, "reason": reason})
+            trace.stories_skipped.append({"id": sid, "reason": reason, **({"detail": detail} if detail else {})})
 
     for story in answer_bank:
         sid = str(story.get("id") or "")
@@ -1685,6 +1726,9 @@ def assign_bank_stories(
         )
         if static_flag_reason is not None:
             record_skip(sid, static_flag_reason)
+            continue
+        if sid in needs_application_id:
+            record_skip(sid, "application_id_required")
             continue
         pool.append(story)
 
@@ -1734,19 +1778,14 @@ def assign_bank_stories(
     chosen_ids: set[str] = set(application_story_ids or set())
     honest_limitation_used = 0
 
-    def conflicts_with_chosen(sid: str) -> bool:
-        for a, b in forbidden_pairs:
-            if (sid == a and b in chosen_ids) or (sid == b and a in chosen_ids):
-                return True
-        return False
-
     for _, _, _, _, c_idx, s_idx in sorted(pairs):
         if picks[c_idx] is not None or s_idx in taken:
             continue
         story = pool[s_idx]
         sid = str(story.get("id") or "")
-        if conflicts_with_chosen(sid):
-            record_skip(sid, "pairing_conflict")
+        conflict = _application_conflict(sid, chosen_ids)
+        if conflict is not None:
+            record_skip(sid, *conflict)
             continue
         flag_reason = _enforce_story_flags(
             story,

@@ -418,6 +418,13 @@ class BulletSelectionTests(unittest.TestCase):
         bullets = select_bullets(role, {}, max_bullets=1)
         self.assertEqual(len(bullets), 1)
 
+    def test_history_bullets_with_disclosure_are_not_emitted(self):
+        role = {"achievements": [
+            {"raw_text": "Used my lived experience to run peer groups.", "needs_review": False},
+            {"raw_text": "Ran fortnightly groups for 20 clients.", "needs_review": False},
+        ]}
+        self.assertEqual(select_bullets(role, {}), ["Ran fortnightly groups for 20 clients."])
+
     def test_select_all_bullets_flattened(self):
         bullets = select_all_bullets(SAMPLE_HISTORY, {}, max_total=10)
         # Should include bullets from both roles, excluding needs_review
@@ -1149,6 +1156,14 @@ class GeneratorNoBannedPhraseTests(unittest.TestCase):
         self.assertNotIn("Over with over", summary, "span_clause grammar collision detected")
         self._assert_no_banned_or_review(summary, "summary (dated roles)")
 
+    def test_summary_span_never_overstates_year_difference(self):
+        """2015-01..2024-12 differs by 9 calendar years, so claim at most 'Over 8 years'."""
+        roles = [{"start_date": "2015-01", "end_date": "2024-12", "achievements": []}]
+        cfg = GenerationConfig(doc_type=DocumentType.RESUME, target_role="Case Manager at cohealth")
+        summary = generate_professional_summary(cfg, roles, {}, {})
+        self.assertIn("Over 8 years", summary)
+        self.assertNotIn("Over 9 years", summary)
+
     def test_closing_no_banned_phrases_all_employer_types(self):
         """All three closing paragraph variants must not emit banned/review phrases."""
         for employer_type in EmployerType:
@@ -1585,32 +1600,40 @@ class AnswerBankTests(unittest.TestCase):
 
     def test_disclosure_stories_are_skipped_and_reported(self):
         from content_engine import SelectionTrace, assign_bank_stories
-        for tier, expected_reason in (
-            (1, "disclosure_guard_unenforceable"),
-            (2, "disclosure_tier"),
-            (3, "disclosure_tier"),
-        ):
+        for tier in (1, 2, 3):
             with self.subTest(tier=tier):
                 trace = SelectionTrace()
                 story = {**_bank_story("A"), "disclosure_tier": tier}
                 picks = assign_bank_stories([HARM_CRITERION["criterion_text"]], [story], trace)
                 self.assertEqual(picks, [None])
-                self.assertEqual(trace.stories_skipped, [{"id": "A", "reason": expected_reason}])
-        # Tier 2 IS allowed when enforceable disclosure guards hold (e.g. lived experience criterion)
-        trace_allowed = SelectionTrace()
+                self.assertEqual(trace.stories_skipped, [{"id": "A", "reason": "disclosure_tier"}])
+        # Default policy (max_auto_disclosure_tier=0) also skips Tier 2 on lived-experience criteria
+        trace_t2 = SelectionTrace()
         story_t2 = {**_bank_story("A"), "disclosure_tier": 2}
         picks_t2 = assign_bank_stories(
             ["Demonstrated lived experience in harm reduction and needle syringe programs"],
             [story_t2, _bank_story("B")],
-            trace_allowed,
+            trace_t2,
         )
-        self.assertEqual(picks_t2, [story_t2])
-        self.assertEqual(trace_allowed.stories_skipped, [])
+        self.assertEqual(picks_t2, [None])
+        self.assertEqual(trace_t2.stories_skipped, [{"id": "A", "reason": "disclosure_tier"}])
 
 
 def _leaf(text: str, lineage: str = "own_resume.txt", **extra) -> dict:
     return {"raw_text": text, "source_lineage": lineage, "domain_tags": ["housing"],
             "needs_review": False, **extra}
+
+
+def _policy_allowing_s23(**scope) -> dict:
+    """Real policy with S23 and Tier 2 unlocked for pairing/ledger tests, plus application_scope overrides."""
+    import copy
+    from lineage_guard import load_policy
+    policy = copy.deepcopy(load_policy())
+    rules = policy["story_rules"]
+    rules["max_auto_disclosure_tier"] = 2
+    rules["excluded_ids"] = [sid for sid in rules["excluded_ids"] if sid != "S23"]
+    rules["application_scope"].update(scope)
+    return policy
 
 
 class LineageGuardWiringTests(unittest.TestCase):
@@ -1714,7 +1737,7 @@ class LineageGuardWiringTests(unittest.TestCase):
             "answers": ["housing tenancy support"],
             "flags": ["Never say 'SENSITIVE forbidden phrase'."],
         }
-        for sid, conflict in (("S9", False), ("S12", True), ("S14", True), ("S2", False)):
+        for sid, conflict in (("S9", True), ("S12", True), ("S14", True), ("S2", False)):
             with self.subTest(sid=sid):
                 code, report, _ = self._run("ksc", [{**enforceable, "id": sid}, _bank_story("B")])
                 self.assertEqual(code, 0)
@@ -1805,6 +1828,7 @@ class LineageGuardWiringTests(unittest.TestCase):
         self.assertEqual(report["source_files_used"], ["own_resume.txt"])
 
     def test_story_ranking_tiers_tiebreak_optional_line_s24_and_pairing(self):
+        from unittest.mock import patch
         from content_engine import SelectionTrace, assign_bank_stories
         # 1. Eligible confirmed outranks ready_for_targeted_review even when review story has more keyword overlap
         confirmed = {
@@ -1857,6 +1881,11 @@ class LineageGuardWiringTests(unittest.TestCase):
             "action": "Addressed dual diagnosis and co-occurring needs.",
             "result": "Group discussed mental health.",
         }
+        reason = "Paired disclosure across documents in one application"
+        pairing_skip = {"id": "S23", "reason": "pairing_conflict", "detail": reason}
+        policy_patch = patch("content_engine.load_policy", return_value=_policy_allowing_s23())
+        policy_patch.start()
+        self.addCleanup(policy_patch.stop)
         tr_pair = SelectionTrace()
         pair_picks = assign_bank_stories(
             [
@@ -1866,11 +1895,12 @@ class LineageGuardWiringTests(unittest.TestCase):
             [s23, s7, distractor],
             tr_pair,
             target_role="Peer Worker",
+            application_story_ids=set(),
         )
         picked_ids = {p["id"] for p in pair_picks if p is not None}
         self.assertIn("S7", picked_ids)
         self.assertNotIn("S23", picked_ids)
-        self.assertIn({"id": "S23", "reason": "pairing_conflict"}, tr_pair.stories_skipped)
+        self.assertIn(pairing_skip, tr_pair.stories_skipped)
 
         app_ids = {"S8"}
         tr_app = SelectionTrace()
@@ -1881,7 +1911,7 @@ class LineageGuardWiringTests(unittest.TestCase):
             application_story_ids=app_ids,
         )
         self.assertEqual(app_picks, [None])
-        self.assertIn({"id": "S23", "reason": "pairing_conflict"}, tr_app.stories_skipped)
+        self.assertIn(pairing_skip, tr_app.stories_skipped)
 
     def test_non_dry_run_gate_blocks_when_block_leaves_exist_and_clears_when_zero(self):
         import json
@@ -2041,6 +2071,71 @@ class LineageGuardWiringTests(unittest.TestCase):
                     history=history, narratives={}, taxonomy={}, user_config={},
                 )
                 self.assertIn(f"banned_phrase_detected: '{phrase}'", warnings)
+
+    def _run_application(self, tmp, sid, application_id=None, **scope):
+        """Dry-run a one-criterion KSC whose only matching story is ``sid``."""
+        import json
+        from unittest.mock import patch
+        import generate_document as gd
+        for name, data in ((gd.HISTORY_FILE, self.HISTORY), (gd.NARRATIVES_FILE, {"narratives": []}),
+                           (gd.TAXONOMY_FILE, {"skills_inventory": []}),
+                           ("bank.json", {"stories": [{**_bank_story("A"), "id": sid}, _bank_story("B")]})):
+            (tmp / name).write_text(json.dumps(data), encoding="utf-8")
+        policy = _policy_allowing_s23(ledger_root=str(tmp / "ledger"), **scope)
+        argv = ["--type", "ksc", "--target", "Worker at Org", "--dry-run",
+                "--criteria", "1. " + HARM_CRITERION["criterion_text"],
+                "--output-dir", str(tmp), "--out-report", str(tmp / "report.json"),
+                "--user-config", str(ENGINE_FIXTURES / "user_config.fixture.json")]
+        if application_id:
+            argv += ["--application-id", application_id]
+        with patch.object(gd, "ANSWER_BANK_PATH", tmp / "bank.json"), \
+                patch.object(gd, "load_policy", return_value=policy), \
+                patch("content_engine.load_policy", return_value=policy):
+            self.assertEqual(gd.main(argv), 0)
+        report = json.loads((tmp / "report.json").read_text(encoding="utf-8"))
+        ledger = tmp / "ledger" / "dry" / f"{(application_id or '').lower()}.json"
+        held = json.loads(ledger.read_text(encoding="utf-8"))["story_ids"] if ledger.exists() else []
+        self.assertFalse((tmp / "ledger" / "live").exists())
+        return report["stories_skipped"], held
+
+    def test_ledger_blocks_forbidden_pair_across_separate_runs(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            self.assertEqual(self._run_application(tmp, "S7", "Org-A"), ([], ["S7"]))
+            skipped, held = self._run_application(tmp, "S23", "org-a")
+            self.assertEqual(skipped, [{"id": "S23", "reason": "pairing_conflict",
+                                        "detail": "Paired disclosure across documents in one application"}])
+            self.assertEqual(held, ["S7"])
+            # A rerun of the same document and a different application are both unaffected.
+            self.assertEqual(self._run_application(tmp, "S7", "org-a"), ([], ["S7"]))
+            self.assertEqual(self._run_application(tmp, "S23", "org-b"), ([], ["S23"]))
+
+    def test_application_id_is_required_unless_scope_disabled(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            for sid in ("S6", "S7", "S23"):
+                self.assertEqual(self._run_application(tmp, sid),
+                                 ([{"id": sid, "reason": "application_id_required"}], []))
+            self.assertEqual(self._run_application(tmp, "S7", enabled=False), ([], []))
+
+    def test_max_per_application_and_real_policy_excludes_s23(self):
+        from unittest.mock import patch
+        from content_engine import _application_conflict, _story_skip_reason
+        policy = _policy_allowing_s23()
+        policy["story_rules"]["cross_document_rules"]["max_per_application"][0]["ids"] = ["S6", "S99"]
+        with patch("content_engine.load_policy", return_value=policy):
+            self.assertEqual(_application_conflict("S99", {"S6"}),
+                             ("max_per_application", "One honest limitation story per application"))
+            self.assertIsNone(_application_conflict("S6", {"S6"}))
+        self.assertEqual(_application_conflict("S8", {"S23"})[0], "pairing_conflict")
+        self.assertEqual(_story_skip_reason({**_bank_story("A"), "id": "S23"}), "excluded_story")
+
+    def test_application_id_rejects_paths(self):
+        import argparse
+        from generate_document import _application_id
+        for bad in ("../x", "a/b", "", "a.b"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                _application_id(bad)
 
 
 if __name__ == "__main__":

@@ -30,10 +30,24 @@
   },
   "qc2_regex": ["\\bover 400\\b", "\\bfour hundred\\b", "\\b400\\+"],
   "story_rules": {
-    "max_auto_disclosure_tier": 2,
-    "excluded_ids": ["S24"],
-    "status_conflict_ids": ["S12", "S14"],
-    "forbidden_pairs": [["S23", "S7"], ["S23", "S8"]],
+    "max_auto_disclosure_tier": 0,
+    "excluded_ids": ["S23", "S24"],
+    "status_conflict_ids": ["S9", "S12", "S14"],
+    "application_scope": {
+      "enabled": true,
+      "ledger_root": "scratch/applications",
+      "require_application_id_for": ["S6", "S7", "S23"],
+      "fail_closed_without_application_id": true
+    },
+    "cross_document_rules": {
+      "forbidden_pairs": [
+        { "ids": ["S7", "S23"], "reason": "Paired disclosure across documents in one application" },
+        { "ids": ["S8", "S23"], "reason": "Paired disclosure across documents in one application" }
+      ],
+      "max_per_application": [
+        { "group": "limitation_stories", "ids": ["S6"], "max": 1, "reason": "One honest limitation story per application" }
+      ]
+    },
     "tier2_criterion_keywords": [
       "lived experience",
       "living experience",
