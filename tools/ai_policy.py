@@ -4,7 +4,7 @@ policy_check(text, purpose) returns the text to send, or None when the call
 must not happen. Callers store None as null and never as 0.
 
 - purpose must be an export profile in config/ai_sharing_policy.json, and the
-  target must not be listed in blocked_targets.
+  target must be listed in approved_targets.
 - Red-tier patterns (config/redaction_patterns.json "red_block") block the call
   unless the run sets CB_ALLOW_RED_TIER=1.
 - Redaction patterns for each policy redaction.fields_to_scan entry are
@@ -40,8 +40,8 @@ def policy_check(text: str, purpose: str, target: str = "gemini_api") -> str | N
     if purpose not in policy["export_profiles"]:
         log.warning("Policy gate: unknown purpose %r — call blocked", purpose)
         return None
-    if target in policy.get("blocked_targets", []):
-        log.warning("Policy gate: target %r is blocked — call blocked", target)
+    if target not in policy["approved_targets"]:
+        log.warning("Policy gate: target %r not approved — call blocked", target)
         return None
     if os.environ.get("CB_ALLOW_RED_TIER") != "1":
         for category, regexes in patterns["red_block"].items():
