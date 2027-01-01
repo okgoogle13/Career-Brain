@@ -39,10 +39,12 @@ if _env_path.exists():
             _k, _, _v = _line.partition("=")
             os.environ.setdefault(_k.strip(), _v.strip().strip('"').strip("'"))
 
+from lineage_guard import filter_engines, load_policy
 from content_engine import (
     DocumentType,
     EmployerType,
     GenerationConfig,
+    SelectionTrace,
     apply_rosetta_stone,
     assign_bank_stories,
     build_ksc_response,
@@ -327,7 +329,8 @@ def _candidate_bullets(history: dict[str, Any]) -> list[str]:
     return bullets
 
 
-def _candidate_narratives(narratives: dict[str, Any]) -> list[str]:
+def _ranked_narratives(narratives: dict[str, Any]) -> list[dict[str, Any]]:
+    """Order non-empty narratives by tier, quality score, then length."""
     indexed = []
     for index, narrative in enumerate(narratives.get("narratives", [])):
         text = _clean_text(narrative.get("full_text"))
@@ -340,9 +343,13 @@ def _candidate_narratives(narratives: dict[str, Any]) -> list[str]:
             tier_value = 99
         quality_score = narrative.get("quality_score", 0)
         word_count = narrative.get("word_count", 0)
-        indexed.append((tier_value, -int(quality_score or 0), -int(word_count or 0), index, text))
-    indexed.sort()
+        indexed.append((tier_value, -int(quality_score or 0), -int(word_count or 0), index, narrative))
+    indexed.sort(key=lambda item: item[:4])
     return [item[-1] for item in indexed]
+
+
+def _candidate_narratives(narratives: dict[str, Any]) -> list[str]:
+    return [_clean_text(n.get("full_text")) for n in _ranked_narratives(narratives)]
 
 
 def _derive_summary(
@@ -491,10 +498,11 @@ def build_placeholder_values_v2(
     narratives: dict[str, Any],
     taxonomy: dict[str, Any],
     user_config: dict[str, Any],
+    trace: SelectionTrace | None = None,
 ) -> tuple[dict[str, str], dict[str, int], list[str]]:
     """Build all placeholder values for the given document type.
 
-    Returns ``(values, stats, warnings)``.
+    Returns ``(values, stats, warnings)``. Selected sources are recorded in ``trace``.
     """
     doc_type = config.doc_type.value
     if doc_type not in PLACEHOLDER_SCHEMA_V2:
@@ -530,17 +538,17 @@ def build_placeholder_values_v2(
     if doc_type == "resume":
         _build_resume_values(
             values, warnings, config, history, narratives, taxonomy,
-            keyword_scores, rosetta_stone, user_config,
+            keyword_scores, rosetta_stone, user_config, trace,
         )
     elif doc_type == "cover_letter":
         _build_cover_letter_values(
             values, warnings, config, history, narratives, taxonomy,
-            keyword_scores, rosetta_stone,
+            keyword_scores, rosetta_stone, trace,
         )
     elif doc_type == "ksc":
         _build_ksc_values(
             values, warnings, config, history, narratives,
-            keyword_scores, rosetta_stone,
+            keyword_scores, rosetta_stone, trace,
         )
 
     # ── Post-processing: Australian Terminology (BS-6.1) + Australian spelling ──
@@ -600,6 +608,7 @@ def _build_resume_values(
     keyword_scores: dict[str, float],
     rosetta_stone: dict[str, dict[str, Any]],
     user_config: dict[str, Any],
+    trace: SelectionTrace | None = None,
 ) -> None:
     """Populate resume placeholder values."""
     # Professional summary
@@ -611,7 +620,7 @@ def _build_resume_values(
     values["{{SUMMARY}}"] = summary  # Legacy compat
 
     # Skills
-    skills = select_skills(taxonomy, keyword_scores)
+    skills = select_skills(taxonomy, keyword_scores, trace=trace)
     for idx, skill in enumerate(skills[:MAX_RESUME_SKILLS], start=1):
         values[f"{{{{SKILL_{idx}}}}}"] = skill
 
@@ -622,14 +631,14 @@ def _build_resume_values(
         values[f"{{{{ROLE_{role_idx}_DATES}}}}"] = _format_date_range(
             role.get("start_date"), role.get("end_date"),
         )
-        bullets = select_bullets(role, keyword_scores)
+        bullets = select_bullets(role, keyword_scores, trace=trace)
         for b_idx, bullet in enumerate(bullets[:MAX_BULLETS_PER_ROLE], start=1):
             if config.rosetta:
                 bullet = apply_rosetta_stone(bullet, rosetta_stone)
             values[f"{{{{ROLE_{role_idx}_BULLET_{b_idx}}}}}"] = _clean_text(bullet)
 
     # Legacy flat bullets (hardcoded 6 to decouple from v1 constants)
-    flat_bullets = select_all_bullets(history, keyword_scores, max_total=6)
+    flat_bullets = select_all_bullets(history, keyword_scores, max_total=6, trace=trace)
     for idx, bullet in enumerate(flat_bullets, start=1):
         if config.rosetta:
             bullet = apply_rosetta_stone(bullet, rosetta_stone)
@@ -660,6 +669,7 @@ def _build_cover_letter_values(
     taxonomy: dict[str, Any],
     keyword_scores: dict[str, float],
     rosetta_stone: dict[str, dict[str, Any]],
+    trace: SelectionTrace | None = None,
 ) -> None:
     """Populate cover letter placeholder values."""
     all_narratives = narratives.get("narratives", [])
@@ -683,6 +693,7 @@ def _build_cover_letter_values(
     hooks = select_narratives(
         all_narratives, narrative_types=["hook"], max_count=1,
     )
+    used: list[dict[str, Any]] = list(hooks)
     if hooks:
         values["{{HOOK_PARAGRAPH}}"] = _clean_text(hooks[0].get("full_text", ""))
     else:
@@ -690,6 +701,7 @@ def _build_cover_letter_values(
         pivots = select_narratives(
             all_narratives, narrative_types=["pivot", "hook"], max_count=1,
         )
+        used.extend(pivots)
         if pivots:
             values["{{HOOK_PARAGRAPH}}"] = _clean_text(pivots[0].get("full_text", ""))
             warnings.append("no_hook_narrative_used_pivot_fallback")
@@ -706,6 +718,7 @@ def _build_cover_letter_values(
         narrative_types=["STAR", "CAR"],
         max_count=MAX_COVER_LETTER_EVIDENCE,
     )
+    used.extend(evidence)
     for idx, narrative in enumerate(evidence, start=1):
         values[f"{{{{EVIDENCE_PARAGRAPH_{idx}}}}}"] = _clean_text(
             narrative.get("full_text", ""),
@@ -719,9 +732,14 @@ def _build_cover_letter_values(
     values["{{SUMMARY}}"] = values.get("{{HOOK_PARAGRAPH}}", "")
 
     # Legacy KSC_RESPONSE placeholders
-    tiered = _candidate_narratives(narratives)
-    for idx, response in enumerate(tiered[:COVER_LETTER_RESPONSE_COUNT], start=1):
-        values[f"{{{{KSC_RESPONSE_{idx}}}}}"] = response
+    tiered = _ranked_narratives(narratives)[:COVER_LETTER_RESPONSE_COUNT]
+    used.extend(tiered)
+    for idx, narrative in enumerate(tiered, start=1):
+        values[f"{{{{KSC_RESPONSE_{idx}}}}}"] = _clean_text(narrative.get("full_text"))
+
+    if trace is not None:
+        for narrative in used:
+            trace.add_narrative(narrative)
 
     if not values.get("{{HOOK_PARAGRAPH}}"):
         warnings.append("hook_paragraph_empty")
@@ -735,6 +753,7 @@ def _build_ksc_values(
     narratives: dict[str, Any],
     keyword_scores: dict[str, float],
     rosetta_stone: dict[str, dict[str, Any]],
+    trace: SelectionTrace | None = None,
 ) -> None:
     """Populate KSC placeholder values."""
     target = _clean_text(config.target_role)
@@ -766,7 +785,9 @@ def _build_ksc_values(
     bank_picks = assign_bank_stories(
         [c.get("criterion_text", "") for c in criteria_list[:max_slots]],
         load_json(ANSWER_BANK_PATH, required=False).get("stories", []),
+        trace,
     )
+    conflict_ids = load_policy()["story_rules"]["status_conflict_ids"]
     used_narratives: set[int] = set()
 
     for c_idx, criterion in enumerate(criteria_list[:max_slots], start=1):
@@ -775,8 +796,17 @@ def _build_ksc_values(
         # Build CAR response
         response = build_ksc_response(
             criterion, all_narratives, history, rosetta_stone, used_narratives,
-            bank_picks[c_idx - 1], use_llm=not config.dry_run,
+            bank_picks[c_idx - 1], use_llm=not config.dry_run, trace=trace,
         )
+        # Advisory only. Reason codes, never flag text: flags can hold personal detail.
+        story = bank_picks[c_idx - 1]
+        if story is not None:
+            if story.get("flags"):
+                warnings.append(f"criterion_{c_idx}_story_guard:{story.get('id')}:has_flags")
+            if story.get("id") in conflict_ids:
+                warnings.append(f"criterion_{c_idx}_story_guard:{story.get('id')}:status_conflict")
+        elif response.get("context"):
+            warnings.append(f"criterion_{c_idx}_unvetted_narrative")
         if not response.pop("llm_used"):
             warnings.append(f"criterion_{c_idx}_llm_not_used")
 
@@ -1106,6 +1136,10 @@ def build_report(
     ksc_word_count_warnings: list[str] | None = None,
     # BS-3.5: unique source files used in content selection
     source_files_used: list[str] | None = None,
+    # Leaves removed by tools/lineage_guard.py, counted by reason
+    lineage_exclusions: dict[str, int] | None = None,
+    unvetted_narratives_used: int = 0,
+    stories_skipped: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """
     Build the document generation report JSON.
@@ -1129,6 +1163,14 @@ def build_report(
         "needs_review_exclusions_count": needs_review_exclusions_count,
         "ksc_word_count_warnings": ksc_word_count_warnings or [],
         "source_files_used": sorted(source_files_used or []),
+        "lineage_exclusions": lineage_exclusions or {},
+        # Kept out of "warnings", where an unknown entry would fail the run.
+        "qc_conflict": {
+            "label": "conflicting",
+            **{qc: (lineage_exclusions or {}).get(qc, 0) for qc in ("qc1", "qc2")},
+        },
+        "unvetted_narratives_used": unvetted_narratives_used,
+        "stories_skipped": stories_skipped or [],
     }
 
 
@@ -1249,7 +1291,11 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         # Load source data
-        history, narratives, taxonomy = load_source_data(args.output_dir)
+        source_history, source_narratives, source_taxonomy = load_source_data(args.output_dir)
+        history, narratives, taxonomy, lineage_exclusions = filter_engines(
+            source_history, source_narratives, source_taxonomy,
+        )
+        trace = SelectionTrace()
         config_data = load_template_config(args.config)
 
         # Resolve template doc ID
@@ -1302,6 +1348,7 @@ def main(argv: list[str] | None = None) -> int:
             narratives=narratives,
             taxonomy=taxonomy,
             user_config=user_config,
+            trace=trace,
         )
         all_warnings.extend(content_warnings)
 
@@ -1340,7 +1387,7 @@ def main(argv: list[str] | None = None) -> int:
         # Collect BS-3.2: needs_review exclusion count
         needs_review_excl = sum(
             1
-            for role in history.get("roles", [])
+            for role in source_history.get("roles", [])
             for ach in role.get("achievements", [])
             if ach.get("needs_review")
         )
@@ -1350,18 +1397,6 @@ def main(argv: list[str] | None = None) -> int:
             w for w in all_warnings
             if "_too_short" in w or "_too_long" in w
         ]
-
-        # Collect BS-3.5: source files used (source_lineage across selected content)
-        source_files: set[str] = set()
-        for role in history.get("roles", []):
-            for ach in role.get("achievements", []):
-                lineage = ach.get("source_lineage", "")
-                if lineage:
-                    source_files.add(lineage)
-        for narrative in narratives.get("narratives", []):
-            lineage = narrative.get("source_lineage", "")
-            if lineage:
-                source_files.add(lineage)
 
         # Write report
         report = build_report(
@@ -1376,7 +1411,10 @@ def main(argv: list[str] | None = None) -> int:
             derived_summary_used=args.summary is None,
             needs_review_exclusions_count=needs_review_excl,
             ksc_word_count_warnings=ksc_wc_warnings,
-            source_files_used=list(source_files),
+            source_files_used=list(trace.source_files),
+            lineage_exclusions=lineage_exclusions,
+            unvetted_narratives_used=len(trace.unvetted_narratives),
+            stories_skipped=trace.stories_skipped,
         )
         report["llm_used"] = args.doc_type == "ksc" and not any(
             w.endswith("_llm_not_used") for w in all_warnings

@@ -1,0 +1,113 @@
+"""Unit tests for tools/lineage_guard.py. Synthetic fixtures only."""
+
+import copy
+
+import pytest
+
+from lineage_guard import audit, classify_leaf, filter_engines, is_selectable_leaf
+
+
+def leaf(text="Plain text", lineage="own_resume.txt", **extra):
+    return {"raw_text": text, "source_lineage": lineage, **extra}
+
+
+@pytest.mark.parametrize("lineage, status", [
+    ("EUC_LFT_UDS_2020.pdf", "block"),
+    ("my_references_2020.docx", "block"),
+    ("client_preferences.docx", "allow"),
+    ("CV_Template_2014.doc", "quarantine"),
+    ("final_combined_resumes.txt", "allow"),
+    ("final_combined_resumes_free-copy.txt", "block"),
+    ("unmatched.txt", "allow"),
+    (["own.txt", "free_copy.docx"], "block"),
+    (None, "missing_lineage"),
+    ([], "missing_lineage"),
+])
+def test_lineage_status(lineage, status):
+    assert classify_leaf(leaf(lineage=lineage)).status == status
+
+
+def test_missing_lineage_is_selectable_but_counted():
+    item = {"raw_text": "No lineage"}
+    assert is_selectable_leaf(item)
+    *_, counts = filter_engines({"roles": [{"achievements": [item]}]}, {}, {})
+    assert counts == {"missing_lineage": 1}
+
+
+@pytest.mark.parametrize("text, blocked", [
+    ("Helped clients with Medicare and TFN applications", False),
+    ("Medicare No: 1234 56789 0", True),
+    ("TFN 123 456 789", True),
+    ("Creatinine within range", True),
+])
+@pytest.mark.parametrize("field", ["raw_text", "suggested_rewrite", "full_text", "text", "achievement"])
+def test_clinical_and_identifier_text(field, text, blocked):
+    item = {field: text, "source_lineage": "own.txt"}
+    assert (classify_leaf(item).status == "block") is blocked
+
+
+@pytest.mark.parametrize("text, flagged", [
+    ("Conducted over 400 interviews", True),
+    ("Conducted over four hundred interviews", True),
+    ("Assessed 400+ clients", True),
+    ("Processed over 4000 records", False),
+    ("Processed 1400+ records", False),
+    ("Conducted over 250 interviews", False),
+])
+def test_qc2(text, flagged):
+    assert ("qc2" in classify_leaf(leaf(text)).qc_flags) is flagged
+
+
+def test_qc1_leaf_text():
+    assert classify_leaf(leaf("Worked at Coutts in 2018")).qc_flags == ("qc1",)
+    assert classify_leaf(leaf("Worked at Coutts in 2016")).qc_flags == ()
+    assert classify_leaf(leaf("Volunteered in 2018")).qc_flags == ()
+
+
+@pytest.mark.parametrize("company, role, start, end, flagged", [
+    ("Coutts", "Senior Business Analyst", "Mar 2016", "Aug 2017", False),
+    ("Royal Bank of Scotland", "Project Manager", "Apr 2015", "Feb 2016", False),
+    ("Royal Bank of Scotland", "Senior Business Analyst", "Mar 2016", "Aug 2017", True),
+    ("Coutts", "Senior Business Analyst", "Mar 2016", "Sep 2017", True),
+    ("RBS", "Analyst", "2018", None, True),
+    ("RBS", "Analyst", "Mar 2016", "Present", True),
+    ("Coutts", "Analyst", "Unknown", "Unknown", False),
+    ("Example Housing", "Worker", "Jan 2018", "Present", False),
+])
+def test_qc1_role_timeline(company, role, start, end, flagged):
+    parent = {"company": company, "role": role, "start_date": start, "end_date": end}
+    assert ("qc1" in classify_leaf(leaf(), parent).qc_flags) is flagged
+
+
+def test_filter_engines_copies_and_drops_empty_roles():
+    engines = (
+        {"roles": [
+            {"role": "Kept", "achievements": [leaf("Good"), leaf("Bad", "free_copy.docx")]},
+            {"role": "Dropped", "achievements": [leaf("Review", needs_review=True)]},
+        ]},
+        {"narratives": [{"full_text": "Good", "source_lineage": "a.txt"},
+                        {"full_text": "over 400", "source_lineage": "a.txt"}]},
+        {"rosetta_stone": {"k": {}}, "skills_inventory": [
+            {"skill_name": "Mixed", "source_lineage": ["own.txt", "free_copy.docx", "cv_template.doc"]},
+            {"skill_name": "Tainted", "source_lineage": ["free_copy.docx", "cv_template.doc"]},
+        ]},
+    )
+    before = copy.deepcopy(engines)
+    history, narratives, taxonomy, counts = filter_engines(*engines)
+
+    assert engines == before
+    assert [r["role"] for r in history["roles"]] == ["Kept"]
+    assert [a["raw_text"] for a in history["roles"][0]["achievements"]] == ["Good"]
+    assert len(narratives["narratives"]) == 1
+    assert taxonomy["skills_inventory"] == [{"skill_name": "Mixed", "source_lineage": ["own.txt"]}]
+    assert taxonomy["rosetta_stone"] == {"k": {}}
+    assert counts == {"block": 1, "needs_review": 1, "qc2": 1, "roles_dropped": 1, "skills_dropped": 1}
+
+
+def test_audit_reports_counts_without_text():
+    result = audit(
+        {"roles": [{"achievements": [leaf("SECRET", "free_copy.docx"), leaf("SECRET")]}]},
+        {"narratives": []}, {"skills_inventory": []},
+    )
+    assert result["achievements"] == {"total": 2, "any_exclusion": 1, "block": 1}
+    assert "SECRET" not in str(result)

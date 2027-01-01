@@ -17,12 +17,13 @@ import logging
 import math
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
 from ai_policy import policy_check
+from lineage_guard import is_selectable_leaf, lineage_sources, load_policy
 
 log = logging.getLogger("content_engine")
 
@@ -234,6 +235,26 @@ def select_roles(
 
 
 # ──────────────────────────────────────────────────────────────────────
+# Selection Trace
+# ──────────────────────────────────────────────────────────────────────
+
+@dataclass
+class SelectionTrace:
+    """Records what was actually placed in a document, for the report."""
+    source_files: set[str] = field(default_factory=set)
+    unvetted_narratives: set[int] = field(default_factory=set)
+    stories_skipped: list[dict[str, str]] = field(default_factory=list)
+
+    def add(self, item: dict[str, Any]) -> None:
+        self.source_files.update(lineage_sources(item))
+
+    def add_narrative(self, narrative: dict[str, Any]) -> None:
+        self.add(narrative)
+        if not narrative.get("vetted"):
+            self.unvetted_narratives.add(id(narrative))
+
+
+# ──────────────────────────────────────────────────────────────────────
 # Bullet Selection
 # ──────────────────────────────────────────────────────────────────────
 
@@ -263,13 +284,14 @@ def select_bullets(
     role: dict[str, Any],
     keyword_scores: dict[str, float],
     max_bullets: int = MAX_BULLETS_PER_ROLE,
+    trace: SelectionTrace | None = None,
 ) -> list[str]:
     """Select and rank bullets within a role.
 
     Prioritises bullets with metrics, then by domain tag relevance.
     Excludes ``needs_review=True`` bullets.
     """
-    candidates: list[tuple[float, int, str]] = []
+    candidates: list[tuple[float, int, str, dict[str, Any]]] = []
 
     for idx, achievement in enumerate(role.get("achievements", [])):
         if achievement.get("needs_review"):
@@ -283,9 +305,12 @@ def select_bullets(
         for tag in achievement.get("domain_tags", []):
             if isinstance(tag, str):
                 score += keyword_scores.get(tag, 0.0) * 0.5
-        candidates.append((score, idx, text))
+        candidates.append((score, idx, text, achievement))
 
     candidates.sort(key=lambda item: (-item[0], item[1]))
+    if trace is not None:
+        for item in candidates[:max_bullets]:
+            trace.add(item[3])
     return [item[2] for item in candidates[:max_bullets]]
 
 
@@ -293,12 +318,13 @@ def select_all_bullets(
     history: dict[str, Any],
     keyword_scores: dict[str, float],
     max_total: int = 6,
+    trace: SelectionTrace | None = None,
 ) -> list[str]:
     """Select the best bullets across all roles, flattened.
 
     Used by the v1-compatible resume placeholder builder.
     """
-    all_bullets: list[tuple[float, int, int, str]] = []
+    all_bullets: list[tuple[float, int, int, str, dict[str, Any]]] = []
     for role_idx, role in enumerate(history.get("roles", [])):
         for ach_idx, achievement in enumerate(role.get("achievements", [])):
             if achievement.get("needs_review"):
@@ -310,9 +336,12 @@ def select_all_bullets(
             for tag in achievement.get("domain_tags", []):
                 if isinstance(tag, str):
                     score += keyword_scores.get(tag, 0.0) * 0.5
-            all_bullets.append((score, role_idx, ach_idx, text))
+            all_bullets.append((score, role_idx, ach_idx, text, achievement))
 
     all_bullets.sort(key=lambda item: (-item[0], item[1], item[2]))
+    if trace is not None:
+        for item in all_bullets[:max_total]:
+            trace.add(item[4])
     return [item[3] for item in all_bullets[:max_total]]
 
 
@@ -532,6 +561,7 @@ def select_skills(
     taxonomy: dict[str, Any],
     keyword_scores: dict[str, float],
     max_skills: int = MAX_RESUME_SKILLS,
+    trace: SelectionTrace | None = None,
 ) -> list[str]:
     """Select and format skills for the resume skills section.
 
@@ -581,7 +611,12 @@ def select_skills(
             unique.append((score, name))
 
     unique.sort(key=lambda item: -item[0])
-    return [item[1] for item in unique[:max_skills]]
+    selected = [item[1] for item in unique[:max_skills]]
+    if trace is not None:
+        for skill in skills_inventory:
+            if skill.get("skill_name") in selected:
+                trace.add(skill)
+    return selected
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -866,6 +901,9 @@ def _extract_grounding_evidence(
         company = role.get("company", "")
         role_title = role.get("role", "")
         for ach_idx, ach in enumerate(role.get("achievements", [])):
+            # Checked here as well as in filter_engines(): this text goes to Gemini.
+            if ach.get("needs_review") or not is_selectable_leaf(ach, role):
+                continue
             text = _clean_text(ach.get("raw_text", ""))
             if not text:
                 continue
@@ -1237,6 +1275,7 @@ def build_ksc_response(
     used_narratives: set[int] | None = None,
     bank_story: dict[str, Any] | None = None,
     use_llm: bool = True,
+    trace: SelectionTrace | None = None,
 ) -> dict[str, Any]:
     """Build a CAR response for a single criterion.
 
@@ -1262,6 +1301,8 @@ def build_ksc_response(
             "result": bank_story.get("result", ""),
         }
         matched: list[dict[str, Any]] = []
+        if trace is not None:
+            trace.add(bank_story)
     else:
         # KSC narrative guard: exclude cover letters and address blocks mis-tagged
         # as STAR in ksc_curated.json during ETL. Uses content-based detection.
@@ -1293,6 +1334,8 @@ def build_ksc_response(
         narrative = matched[0]
         if used_narratives is not None:
             used_narratives.add(id(narrative))
+        if trace is not None:
+            trace.add_narrative(narrative)
         full_text = _clean_text(narrative.get("full_text", ""))
 
         # Attempt LLM-driven recruiter rewrite first; fall back to heuristic split
@@ -1322,7 +1365,7 @@ def build_ksc_response(
     # Select supporting bullets from career history
     support_bullets = _select_support_bullets(
         history, competencies, max_bullets=MAX_KSC_SUPPORT_BULLETS,
-        criterion_text=criterion_text,
+        criterion_text=criterion_text, trace=trace,
     )
     for idx, bullet in enumerate(support_bullets, start=1):
         response[f"support_bullet_{idx}"] = bullet
@@ -1331,9 +1374,23 @@ def build_ksc_response(
     return response
 
 
+def _story_skip_reason(story: dict[str, Any]) -> str | None:
+    """Return why a story cannot be assigned automatically, or None if it can."""
+    if story.get("status") != "confirmed":
+        return "not_confirmed"
+    if any("[[" in (story.get(k) or "") for k in ("situation", "action", "result")):
+        return "unresolved_text"
+    if any("NEEDS VALIDATION" in str(f) for f in (story.get("flags") or [])):
+        return "needs_validation"
+    if (story.get("disclosure_tier") or 0) > load_policy()["story_rules"]["max_auto_disclosure_tier"]:
+        return "disclosure_tier"
+    return None
+
+
 def assign_bank_stories(
     criteria_texts: list[str],
     answer_bank: list[dict[str, Any]],
+    trace: SelectionTrace | None = None,
 ) -> list[dict[str, Any] | None]:
     """Assign at most one confirmed answer-bank story to each criterion.
 
@@ -1342,14 +1399,18 @@ def assign_bank_stories(
     are assigned strongest first across all criteria, so a weak early match
     cannot take a story a later criterion matches better. No story is reused;
     a criterion with no story scoring above 0 gets None.
+
+    Stories above ``max_auto_disclosure_tier`` (config/lineage_policy.json) are
+    never assigned: disclosure is an explicit choice for each application.
     """
     picks: list[dict[str, Any] | None] = [None] * len(criteria_texts)
-    pool = [
-        s for s in answer_bank
-        if s.get("status") == "confirmed"
-        and not any("[[" in (s.get(k) or "") for k in ("situation", "action", "result"))
-        and not any("NEEDS VALIDATION" in str(f) for f in (s.get("flags") or []))
-    ]
+    pool = []
+    for story in answer_bank:
+        reason = _story_skip_reason(story)
+        if reason is None:
+            pool.append(story)
+        elif trace is not None:
+            trace.stories_skipped.append({"id": str(story.get("id")), "reason": reason})
     if not pool:
         return picks
     story_stems = [
@@ -1378,12 +1439,13 @@ def _select_support_bullets(
     competencies: list[str],
     max_bullets: int = 2,
     criterion_text: str = "",
+    trace: SelectionTrace | None = None,
 ) -> list[str]:
     """Select supporting bullets from career history that match
     the criterion's competencies, falling back to criterion word overlap
     when no bullet matches by tag."""
-    candidates: list[tuple[int, int, str]] = []
-    fallback: list[tuple[int, int, str]] = []
+    candidates: list[tuple[int, int, str, dict[str, Any]]] = []
+    fallback: list[tuple[int, int, str, dict[str, Any]]] = []
     criterion_stems = _content_stems(criterion_text)
     min_stems = _matching_rules().get("min_bullet_stems", 2)
 
@@ -1403,14 +1465,17 @@ def _select_support_bullets(
             match_count = sum(1 for c in competencies if c in " ".join(tags))
 
             if match_count > 0:
-                candidates.append((match_count, role_idx * 100 + ach_idx, text))
+                candidates.append((match_count, role_idx * 100 + ach_idx, text, achievement))
             elif criterion_stems:
                 overlap = len(criterion_stems & _content_stems(text))
                 if overlap >= min_stems:
-                    fallback.append((overlap, role_idx * 100 + ach_idx, text))
+                    fallback.append((overlap, role_idx * 100 + ach_idx, text, achievement))
 
     candidates = candidates or fallback
     candidates.sort(key=lambda item: (-item[0], item[1]))
+    if trace is not None:
+        for item in candidates[:max_bullets]:
+            trace.add(item[3])
     return [item[2] for item in candidates[:max_bullets]]
 
 

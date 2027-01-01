@@ -1,0 +1,36 @@
+{
+  "description": "Leaf-level source and QC rules used by tools/lineage_guard.py. Lineage is lowercased with _ and - replaced by a space before matching. Precedence: block, quarantine, allow; unmatched lineage is allowed. Separate from EXCLUDE_SUBSTRINGS in tools/export_clean_corpus.py. Numbered Medicare/TFN patterns come from config/redaction_patterns.json.",
+  "block_literals": [
+    "kassie",
+    "euc lft uds",
+    "free copy",
+    "ats stylish",
+    "example master resume",
+    "robert walters",
+    "geminis responses"
+  ],
+  "block_regex": ["\\breferences\\b"],
+  "quarantine_literals": ["cv template"],
+  "allow_literals": ["final combined resumes", "emailing resumes combined"],
+  "clinical_block_regex": [
+    "\\b(?:pathology|specimen|creatinine|bilirubin|patient\\s+id|lab\\s+no)\\b"
+  ],
+  "qc1": {
+    "employer_regex": "\\brbs\\b|royal bank|coutts",
+    "text_year": "2018",
+    "latest_role_end": "Aug 2017",
+    "duplicate_roles": [
+      {
+        "company": "Royal Bank of Scotland",
+        "role": "Senior Business Analyst",
+        "start_date": "Mar 2016",
+        "end_date": "Aug 2017"
+      }
+    ]
+  },
+  "qc2_regex": ["\\bover (?:400|four hundred)\\b", "\\b400\\+"],
+  "story_rules": {
+    "max_auto_disclosure_tier": 0,
+    "status_conflict_ids": ["S9", "S12", "S14"]
+  }
+}

@@ -1583,6 +1583,129 @@ class AnswerBankTests(unittest.TestCase):
             shutil.rmtree(tmp)
         self.assertEqual(values["{{KSC_1_CONTEXT}}"], story["situation"])
 
+    def test_disclosure_stories_are_skipped_and_reported(self):
+        from content_engine import SelectionTrace, assign_bank_stories
+        for tier in (1, 2, 3):
+            with self.subTest(tier=tier):
+                trace = SelectionTrace()
+                story = {**_bank_story("A"), "disclosure_tier": tier}
+                picks = assign_bank_stories([HARM_CRITERION["criterion_text"]], [story], trace)
+                self.assertEqual(picks, [None])
+                self.assertEqual(trace.stories_skipped, [{"id": "A", "reason": "disclosure_tier"}])
+
+
+def _leaf(text: str, lineage: str = "own_resume.txt", **extra) -> dict:
+    return {"raw_text": text, "source_lineage": lineage, "domain_tags": ["housing"],
+            "needs_review": False, **extra}
+
+
+class LineageGuardWiringTests(unittest.TestCase):
+    """main() filters every engine first and reports only what it used."""
+
+    HISTORY = {"roles": [
+        {"company": "Example Housing", "role": "Support Worker", "start_date": "Jan 2020",
+         "end_date": "Dec 2021", "achievements": [
+             _leaf("Supported 12 clients to keep their housing tenancy"),
+             _leaf("BLOCKED housing tenancy bullet", "ATS_Stylish_sample.docx", domain_tags=["zz_tainted"]),
+             _leaf("QUARANTINED housing tenancy bullet", "CV_Template_2014.doc"),
+             _leaf("Completed over 400 housing tenancy interviews"),
+             _leaf("UNREVIEWED housing tenancy bullet", needs_review=True),
+         ]},
+        {"company": "Empty Org", "role": "Ghost Role", "start_date": "Jan 2022",
+         "end_date": "Present", "achievements": [_leaf("x", "free_copy.docx")]},
+    ]}
+    NARRATIVES = {"narratives": [
+        {"narrative_type": kind, "full_text": f"{kind} text about housing tenancy. I acted on it. It worked.",
+         "source_lineage": f"{kind}_own.txt", "quality_tier": 2, "vetted": False}
+        for kind in ("hook", "STAR")
+    ] + [
+        {"narrative_type": kind, "full_text": f"BLOCKED {kind} about housing tenancy. I acted. It worked.",
+         "source_lineage": "ATS_Stylish_sample.docx", "quality_tier": 1, "vetted": False}
+        for kind in ("hook", "STAR")
+    ]}
+    TAXONOMY = {"rosetta_stone": {}, "keyword_bank": {}, "skills_inventory": [
+        {"skill_name": "Tenancy Support", "source_lineage": ["own_resume.txt", "free_copy.docx"]},
+    ]}
+
+    def _run(self, doc_type: str, stories: list[dict] | None = None) -> tuple[int, dict, dict]:
+        import json
+        from unittest.mock import patch
+        import generate_document as gd
+        tmp = Path(tempfile.mkdtemp())
+        captured: dict = {}
+
+        def capture(**kwargs):
+            result = build_placeholder_values_v2(**kwargs)
+            captured.update(result[0])
+            return result
+
+        try:
+            for name, data in ((gd.HISTORY_FILE, self.HISTORY), (gd.NARRATIVES_FILE, self.NARRATIVES),
+                               (gd.TAXONOMY_FILE, self.TAXONOMY), ("bank.json", {"stories": stories or []})):
+                (tmp / name).write_text(json.dumps(data), encoding="utf-8")
+            argv = ["--type", doc_type, "--target", "Test Role at Test Org", "--dry-run",
+                    "--output-dir", str(tmp), "--out-report", str(tmp / "report.json"),
+                    "--user-config", str(ENGINE_FIXTURES / "user_config.fixture.json")]
+            if doc_type == "ksc":
+                argv += ["--criteria", "1. Demonstrated experience in housing tenancy support."]
+            with patch.object(gd, "ANSWER_BANK_PATH", tmp / "bank.json"), \
+                    patch.object(gd, "build_placeholder_values_v2", side_effect=capture):
+                code = gd.main(argv)
+            return code, json.loads((tmp / "report.json").read_text(encoding="utf-8")), captured
+        finally:
+            shutil.rmtree(tmp)
+
+    def test_excluded_leaves_never_reach_output_and_exit_is_zero(self):
+        expected = {
+            "resume": ["own_resume.txt"],
+            "cover_letter": ["STAR_own.txt", "hook_own.txt"],
+            "ksc": ["STAR_own.txt", "own_resume.txt"],
+        }
+        for doc_type, sources in expected.items():
+            with self.subTest(doc_type=doc_type):
+                code, report, values = self._run(doc_type)
+                self.assertEqual(code, 0, report["warnings"])
+                self.assertEqual(report["source_files_used"], sources)
+                text = " ".join(values.values())
+                for marker in ("BLOCKED", "QUARANTINED", "UNREVIEWED", "over 400", "Ghost Role"):
+                    self.assertNotIn(marker, text)
+                self.assertEqual(report["qc_conflict"], {"label": "conflicting", "qc1": 0, "qc2": 1})
+                self.assertEqual(report["lineage_exclusions"]["provenance_unconfirmed"], 1)
+                self.assertEqual(report["lineage_exclusions"]["roles_dropped"], 1)
+                self.assertEqual(report["needs_review_exclusions_count"], 1)
+
+    def test_blocked_tags_do_not_shape_summary(self):
+        _, _, values = self._run("resume")
+        self.assertNotIn("zz tainted", values["{{PROFESSIONAL_SUMMARY}}"].lower())
+
+    def test_unvetted_narrative_use_is_reported(self):
+        _, letter, _ = self._run("cover_letter")
+        self.assertEqual(letter["unvetted_narratives_used"], 2)
+        _, ksc, _ = self._run("ksc")
+        self.assertEqual(ksc["unvetted_narratives_used"], 1)
+        self.assertIn("criterion_1_unvetted_narrative", ksc["warnings"])
+
+    def test_story_guard_uses_reason_codes_only(self):
+        import json
+        story = {**_bank_story("A"), "answers": ["housing tenancy support"], "flags": ["SENSITIVE detail"]}
+        for sid, conflict in (("S9", True), ("S12", True), ("S14", True), ("S2", False)):
+            with self.subTest(sid=sid):
+                code, report, _ = self._run("ksc", [{**story, "id": sid}, _bank_story("B")])
+                self.assertEqual(code, 0)
+                self.assertIn(f"criterion_1_story_guard:{sid}:has_flags", report["warnings"])
+                self.assertEqual(f"criterion_1_story_guard:{sid}:status_conflict" in report["warnings"], conflict)
+                self.assertNotIn("SENSITIVE", json.dumps(report))
+                self.assertIn("synthetic", report["source_files_used"])
+                self.assertEqual(report["unvetted_narratives_used"], 0)
+
+    def test_grounding_evidence_is_filtered_directly(self):
+        # Dry runs never call this function, so main() tests cannot cover it.
+        from content_engine import _extract_grounding_evidence
+        evidence = _extract_grounding_evidence(self.HISTORY, ["housing"])
+        self.assertEqual(
+            evidence, "- [Example Housing / Support Worker] Supported 12 clients to keep their housing tenancy",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
