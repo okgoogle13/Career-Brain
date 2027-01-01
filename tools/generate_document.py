@@ -39,7 +39,14 @@ if _env_path.exists():
             _k, _, _v = _line.partition("=")
             os.environ.setdefault(_k.strip(), _v.strip().strip('"').strip("'"))
 
-from lineage_guard import filter_engines, load_policy
+from lineage_guard import (
+    audit as audit_engines,
+    count_qc_occurrences,
+    filter_engines,
+    is_citable_leaf,
+    lineage_sources,
+    load_policy,
+)
 from content_engine import (
     DocumentType,
     EmployerType,
@@ -317,7 +324,7 @@ def _candidate_bullets(history: dict[str, Any]) -> list[str]:
     bullets: list[str] = []
     for role in history.get("roles", []):
         for achievement in role.get("achievements", []):
-            if achievement.get("needs_review"):
+            if not is_citable_leaf(achievement, role, require_lineage="source_lineage" in achievement):
                 continue
             text = _clean_text(
                 achievement.get("raw_text")
@@ -330,9 +337,11 @@ def _candidate_bullets(history: dict[str, Any]) -> list[str]:
 
 
 def _ranked_narratives(narratives: dict[str, Any]) -> list[dict[str, Any]]:
-    """Order non-empty narratives by tier, quality score, then length."""
+    """Order eligible non-empty narratives by tier, quality score, then length."""
     indexed = []
     for index, narrative in enumerate(narratives.get("narratives", [])):
+        if not is_citable_leaf(narrative, require_lineage="source_lineage" in narrative):
+            continue
         text = _clean_text(narrative.get("full_text"))
         if not text:
             continue
@@ -361,6 +370,8 @@ def _derive_summary(
     tags: dict[str, int] = {}
     for role in history.get("roles", []):
         for achievement in role.get("achievements", []):
+            if not is_citable_leaf(achievement, role, require_lineage="source_lineage" in achievement):
+                continue
             for tag in achievement.get("domain_tags", []):
                 if isinstance(tag, str) and tag:
                     tags[tag] = tags.get(tag, 0) + 1
@@ -372,7 +383,7 @@ def _derive_summary(
     if _candidate_bullets(history):
         return f"Targeting {target_role} roles with selected achievements from the Career Brain evidence base."
 
-    if narratives.get("narratives"):
+    if _candidate_narratives(narratives):
         return f"Targeting {target_role} roles with curated career evidence and selection criteria examples."
 
     if taxonomy and taxonomy:
@@ -593,6 +604,12 @@ def build_placeholder_values_v2(
                 text = text.replace(sentinel, original)
             values[ph] = text
 
+    # KSC responses are scanned per criterion in _build_ksc_values().
+    if doc_type != "ksc":
+        skip = {"{{TARGET_ROLE}}", "{{EMPLOYER_ORG}}"}
+        prose = [t for ph, t in values.items() if t and ph not in skip and not ph.startswith("{{CONTACT_")]
+        # Separate fields so a phrase cannot match across two placeholders.
+        warnings.extend(scan_voice_phrases(" | ".join(prose), ats_rules, pd_text=config.job_ad_text))
 
     return values, _count_stats(values), warnings
 
@@ -611,7 +628,7 @@ def _build_resume_values(
     trace: SelectionTrace | None = None,
 ) -> None:
     """Populate resume placeholder values."""
-    # Professional summary
+    # Professional summary (keep role and summary inputs unchanged on filtered history)
     selected_roles = select_roles(history, config.target_role, keyword_scores)
     summary = generate_professional_summary(
         config, selected_roles, keyword_scores, rosetta_stone,
@@ -619,8 +636,22 @@ def _build_resume_values(
     values["{{PROFESSIONAL_SUMMARY}}"] = summary
     values["{{SUMMARY}}"] = summary  # Legacy compat
 
+    # Eligible citable original IDs in history for mixed-source skill attribution
+    citable_hist_sources = {
+        s
+        for role in history.get("roles", [])
+        for ach in role.get("achievements", [])
+        if is_citable_leaf(ach, role)
+        for s in lineage_sources(ach)
+    }
+
     # Skills
-    skills = select_skills(taxonomy, keyword_scores, trace=trace)
+    skills = select_skills(
+        taxonomy,
+        keyword_scores,
+        trace=trace,
+        eligible_evidence_sources=citable_hist_sources,
+    )
     for idx, skill in enumerate(skills[:MAX_RESUME_SKILLS], start=1):
         values[f"{{{{SKILL_{idx}}}}}"] = skill
 
@@ -689,7 +720,8 @@ def _build_cover_letter_values(
     values["{{CURRENT_DATE}}"] = datetime.now(timezone.utc).strftime("%-d %B %Y")
     values["{{TARGET_ROLE}}"] = target
 
-    # Hook paragraph (from narratives type "hook")
+    # Hook paragraph: use eligible narratives if present; otherwise derive from eligible career history
+    # rather than falling back to unvetted curated narratives.
     hooks = select_narratives(
         all_narratives, narrative_types=["hook"], max_count=1,
     )
@@ -697,7 +729,6 @@ def _build_cover_letter_values(
     if hooks:
         values["{{HOOK_PARAGRAPH}}"] = _clean_text(hooks[0].get("full_text", ""))
     else:
-        # Fallback: use a high-tier pivot narrative
         pivots = select_narratives(
             all_narratives, narrative_types=["pivot", "hook"], max_count=1,
         )
@@ -706,23 +737,38 @@ def _build_cover_letter_values(
             values["{{HOOK_PARAGRAPH}}"] = _clean_text(pivots[0].get("full_text", ""))
             warnings.append("no_hook_narrative_used_pivot_fallback")
         else:
+            selected_roles = select_roles(history, config.target_role, keyword_scores)
+            if selected_roles:
+                values["{{HOOK_PARAGRAPH}}"] = generate_professional_summary(
+                    config, selected_roles, keyword_scores, rosetta_stone,
+                )
             warnings.append("no_hook_or_pivot_narrative_available")
 
     # Bridge paragraph (Rosetta Stone)
     bridge = generate_bridge_paragraph(rosetta_stone, keyword_scores)
     values["{{BRIDGE_PARAGRAPH}}"] = bridge
 
-    # Evidence paragraphs (STAR/CAR narratives)
+    # Evidence paragraphs: eligible narratives if any, else eligible career-history achievements
+    # or eligible answer-bank stories — never unvetted curated narratives or needs_review leaves.
     evidence = select_narratives(
         all_narratives,
         narrative_types=["STAR", "CAR"],
         max_count=MAX_COVER_LETTER_EVIDENCE,
     )
     used.extend(evidence)
-    for idx, narrative in enumerate(evidence, start=1):
-        values[f"{{{{EVIDENCE_PARAGRAPH_{idx}}}}}"] = _clean_text(
-            narrative.get("full_text", ""),
+    if evidence:
+        for idx, narrative in enumerate(evidence, start=1):
+            values[f"{{{{EVIDENCE_PARAGRAPH_{idx}}}}}"] = _clean_text(
+                narrative.get("full_text", ""),
+            )
+    else:
+        cl_bullets = select_all_bullets(
+            history, keyword_scores, max_total=MAX_COVER_LETTER_EVIDENCE, trace=trace,
         )
+        for idx, bullet in enumerate(cl_bullets, start=1):
+            if config.rosetta:
+                bullet = apply_rosetta_stone(bullet, rosetta_stone)
+            values[f"{{{{EVIDENCE_PARAGRAPH_{idx}}}}}"] = _clean_text(bullet)
 
     # Closing paragraph
     closing = generate_closing_paragraph(config, keyword_scores)
@@ -731,11 +777,18 @@ def _build_cover_letter_values(
     # Legacy summary
     values["{{SUMMARY}}"] = values.get("{{HOOK_PARAGRAPH}}", "")
 
-    # Legacy KSC_RESPONSE placeholders
+    # Legacy KSC_RESPONSE placeholders: eligible narratives only, else eligible flat bullets
     tiered = _ranked_narratives(narratives)[:COVER_LETTER_RESPONSE_COUNT]
     used.extend(tiered)
-    for idx, narrative in enumerate(tiered, start=1):
-        values[f"{{{{KSC_RESPONSE_{idx}}}}}"] = _clean_text(narrative.get("full_text"))
+    if tiered:
+        for idx, narrative in enumerate(tiered, start=1):
+            values[f"{{{{KSC_RESPONSE_{idx}}}}}"] = _clean_text(narrative.get("full_text"))
+    else:
+        legacy_bullets = select_all_bullets(
+            history, keyword_scores, max_total=COVER_LETTER_RESPONSE_COUNT, trace=trace,
+        )
+        for idx, bullet in enumerate(legacy_bullets, start=1):
+            values[f"{{{{KSC_RESPONSE_{idx}}}}}"] = _clean_text(bullet)
 
     if trace is not None:
         for narrative in used:
@@ -782,12 +835,20 @@ def _build_ksc_values(
         )
 
     all_narratives = narratives.get("narratives", [])
+    answer_bank_stories = load_json(ANSWER_BANK_PATH, required=False).get("stories", [])
+    conflict_ids = set(load_policy()["story_rules"]["status_conflict_ids"])
+    for bank_entry in answer_bank_stories:
+        sid = str(bank_entry.get("id") or "")
+        if sid in conflict_ids:
+            warnings.append(f"story_status_conflict:{sid}")
+
     bank_picks = assign_bank_stories(
         [c.get("criterion_text", "") for c in criteria_list[:max_slots]],
-        load_json(ANSWER_BANK_PATH, required=False).get("stories", []),
+        answer_bank_stories,
         trace,
+        target_role=target,
+        job_ad_text=config.job_ad_text or "",
     )
-    conflict_ids = load_policy()["story_rules"]["status_conflict_ids"]
     used_narratives: set[int] = set()
 
     for c_idx, criterion in enumerate(criteria_list[:max_slots], start=1):
@@ -853,6 +914,113 @@ def make_replace_requests(values: dict[str, str]) -> list[dict[str, Any]]:
             }
         )
     return requests
+
+
+def prune_empty_sections_requests(
+    document: dict[str, Any],
+    values: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Build descending deleteContentRange requests to hide empty sections/lines at render time.
+
+    Removes:
+    - Paragraph lines left empty or carrying only a bare bullet glyph ("-") after
+      placeholder replacement.
+    - Section headings (HEADING_1 / HEADING_2) whose body paragraphs are all empty
+      (e.g. SKILLS, EDUCATION, CERTIFICATIONS, or unused role/criterion slots).
+    Never deletes the final trailing newline of the Google Doc body.
+    """
+    content = document.get("body", {}).get("content", [])
+    if not content:
+        return []
+
+    doc_end = content[-1].get("endIndex", 1)
+    paras: list[dict[str, Any]] = []
+    for elem in content:
+        para = elem.get("paragraph")
+        if not para:
+            continue
+        start = elem.get("startIndex")
+        end = elem.get("endIndex")
+        if start is None or end is None:
+            continue
+        raw = "".join(
+            r.get("textRun", {}).get("content", "")
+            for r in para.get("elements", [])
+        )
+        style = para.get("paragraphStyle", {}).get("namedStyleType", "NORMAL_TEXT")
+        stripped = raw.strip()
+        is_empty_bullet = stripped in ("-", "•", "*")
+        is_empty_comma_list = bool(stripped) and all(c in ", " for c in stripped)
+        is_blank = stripped == "" or is_empty_bullet or is_empty_comma_list
+        clean_raw = raw
+        if not is_blank and "," in raw:
+            # Collapse empty comma slots from inline skills ("Skill 1, Skill 2, , , ")
+            collapsed = re.sub(r"(?:,\s*){2,}", ", ", stripped).strip(", ")
+            if collapsed and collapsed != stripped:
+                clean_raw = collapsed + ("\n" if raw.endswith("\n") else "")
+        paras.append({
+            "start": start,
+            "end": end,
+            "style": style,
+            "raw": raw,
+            "clean_raw": clean_raw,
+            "stripped": stripped,
+            "is_blank": is_blank,
+        })
+
+    delete_indices: set[int] = set()
+    for idx, p in enumerate(paras):
+        if p["is_blank"]:
+            delete_indices.add(idx)
+
+    # Check HEADING_2 subsections first (roles / criteria), then HEADING_1 sections
+    for heading_level, stop_styles in (
+        ("HEADING_2", {"HEADING_1", "HEADING_2"}),
+        ("HEADING_1", {"HEADING_1"}),
+    ):
+        for idx, p in enumerate(paras):
+            if p["style"] != heading_level:
+                continue
+            children = []
+            j = idx + 1
+            while j < len(paras) and paras[j]["style"] not in stop_styles:
+                children.append(j)
+                j += 1
+            if not children or all(c in delete_indices for c in children):
+                delete_indices.add(idx)
+
+    # Merge contiguous delete ranges and clamp before doc_end - 1 (Docs forbids deleting final \n)
+    ranges: list[tuple[int, int]] = []
+    for idx in sorted(delete_indices):
+        s, e = paras[idx]["start"], min(paras[idx]["end"], doc_end - 1)
+        if s >= e:
+            continue
+        if ranges and ranges[-1][1] == s:
+            ranges[-1] = (ranges[-1][0], e)
+        else:
+            ranges.append((s, e))
+
+    # Build requests in strictly descending index order so offsets stay valid
+    ops: list[tuple[int, dict[str, Any]]] = []
+    for s, e in ranges:
+        ops.append((s, {"deleteContentRange": {"range": {"startIndex": s, "endIndex": e}}}))
+    for idx, p in enumerate(paras):
+        if idx in delete_indices or p["clean_raw"] == p["raw"]:
+            continue
+        # Trim trailing empty comma separators at the end of a partially-filled inline skills line
+        prefix_len = len(p["clean_raw"].rstrip("\n"))
+        raw_no_nl = p["raw"].rstrip("\n")
+        if raw_no_nl.startswith(p["clean_raw"].rstrip("\n")) and len(raw_no_nl) > prefix_len:
+            del_start = p["start"] + prefix_len
+            del_end = p["start"] + len(raw_no_nl)
+            if del_start < del_end <= doc_end - 1:
+                ops.append((
+                    del_start,
+                    {"deleteContentRange": {"range": {"startIndex": del_start, "endIndex": del_end}}},
+                ))
+
+    ops.sort(key=lambda item: -item[0])
+    return [req for _, req in ops]
 
 
 def find_unresolved_placeholders(text: str) -> list[str]:
@@ -1099,6 +1267,13 @@ def clone_and_replace(
         ).execute()
 
         document = docs_service.documents().get(documentId=doc_id).execute()
+        prune_reqs = prune_empty_sections_requests(document, values)
+        if prune_reqs:
+            docs_service.documents().batchUpdate(
+                documentId=doc_id,
+                body={"requests": prune_reqs},
+            ).execute()
+            document = docs_service.documents().get(documentId=doc_id).execute()
     except Exception as exc:
         if type(exc).__name__ == "HttpError":
             raise DocumentGenerationError(f"Google API Error: {exc}") from exc
@@ -1138,8 +1313,11 @@ def build_report(
     source_files_used: list[str] | None = None,
     # Leaves removed by tools/lineage_guard.py, counted by reason
     lineage_exclusions: dict[str, int] | None = None,
+    qc_occurrences: dict[str, Any] | None = None,
     unvetted_narratives_used: int = 0,
     stories_skipped: list[dict[str, str]] | None = None,
+    status_conflicts: list[str] | None = None,
+    non_dry_run_gate_cleared: bool | None = None,
 ) -> dict[str, Any]:
     """
     Build the document generation report JSON.
@@ -1167,10 +1345,25 @@ def build_report(
         # Kept out of "warnings", where an unknown entry would fail the run.
         "qc_conflict": {
             "label": "conflicting",
-            **{qc: (lineage_exclusions or {}).get(qc, 0) for qc in ("qc1", "qc2")},
+            "qc1": (qc_occurrences or lineage_exclusions or {}).get("qc1", 0),
+            "qc2": (qc_occurrences or lineage_exclusions or {}).get("qc2", 0),
+            **(
+                {
+                    "original": qc_occurrences["original"],
+                    "rewrite": qc_occurrences["rewrite"],
+                }
+                if qc_occurrences and "original" in qc_occurrences
+                else {}
+            ),
         },
         "unvetted_narratives_used": unvetted_narratives_used,
         "stories_skipped": stories_skipped or [],
+        "status_conflicts": sorted(status_conflicts or []),
+        **(
+            {"non_dry_run_gate_cleared": non_dry_run_gate_cleared}
+            if non_dry_run_gate_cleared is not None
+            else {}
+        ),
     }
 
 
@@ -1292,6 +1485,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         # Load source data
         source_history, source_narratives, source_taxonomy = load_source_data(args.output_dir)
+        db_audit = audit_engines(source_history, source_narratives, source_taxonomy)
+        gate_cleared = bool(db_audit["non_dry_run_gate"]["cleared"])
+        if not args.dry_run and not gate_cleared:
+            raise DocumentGenerationError(
+                f"Non-dry-run gate blocked: {db_audit['non_dry_run_gate']['block_leaves']} "
+                "block-class leaves remain in database engines."
+            )
+        qc_occurrences = db_audit["qc_occurrences"]
         history, narratives, taxonomy, lineage_exclusions = filter_engines(
             source_history, source_narratives, source_taxonomy,
         )
@@ -1398,6 +1599,16 @@ def main(argv: list[str] | None = None) -> int:
             if "_too_short" in w or "_too_long" in w
         ]
 
+        status_conflicts = sorted({
+            w.split(":", 1)[1]
+            for w in all_warnings
+            if w.startswith("story_status_conflict:")
+        } | {
+            str(s.get("id"))
+            for s in load_json(ANSWER_BANK_PATH, required=False).get("stories", [])
+            if str(s.get("id")) in set(load_policy()["story_rules"]["status_conflict_ids"])
+        })
+
         # Write report
         report = build_report(
             template=args.doc_type,
@@ -1413,8 +1624,11 @@ def main(argv: list[str] | None = None) -> int:
             ksc_word_count_warnings=ksc_wc_warnings,
             source_files_used=list(trace.source_files),
             lineage_exclusions=lineage_exclusions,
+            qc_occurrences=qc_occurrences,
             unvetted_narratives_used=len(trace.unvetted_narratives),
             stories_skipped=trace.stories_skipped,
+            status_conflicts=status_conflicts,
+            non_dry_run_gate_cleared=gate_cleared,
         )
         report["llm_used"] = args.doc_type == "ksc" and not any(
             w.endswith("_llm_not_used") for w in all_warnings
@@ -1439,14 +1653,29 @@ def main(argv: list[str] | None = None) -> int:
             log.info("Generated document link: %s", generated_doc_link)
 
         # Determine exit code per BS-3.4: 0 on success.
-        # "dry_run_no_google_document_created" is expected behavior during --dry-run.
-        # Word-count warnings (BS-3.3) and per-criterion KSC rubric/ATS/voice warnings
-        # are advisory content metrics recorded in the report.
+        # Advisory warnings record content/fallback/story metrics without changing
+        # exit status or masking fatal warnings.
+        advisory_exact = {
+            "dry_run_no_google_document_created",
+            "no_hook_narrative_used_pivot_fallback",
+            "no_hook_or_pivot_narrative_available",
+            "hook_paragraph_empty",
+            "contact_name_missing",
+        }
+        advisory_prefixes = (
+            "criterion_",
+            "story_status_conflict:",
+            "ksc_criteria_truncated:",
+            "banned_phrase_detected:",
+            "review_phrase_flagged:",
+            "overclaim_term_flagged:",
+            "voice_review_override_honoured:",
+        )
         fatal_or_blocking_warnings = [
             w for w in all_warnings
-            if w != "dry_run_no_google_document_created"
+            if w not in advisory_exact
             and not ("_too_short" in w or "_too_long" in w)
-            and not w.startswith("criterion_")
+            and not w.startswith(advisory_prefixes)
         ]
         return 1 if (fatal_or_blocking_warnings or unresolved_tokens) else 0
 

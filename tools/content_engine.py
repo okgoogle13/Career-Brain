@@ -23,7 +23,14 @@ from pathlib import Path
 from typing import Any
 
 from ai_policy import policy_check
-from lineage_guard import is_selectable_leaf, lineage_sources, load_policy
+from lineage_guard import (
+    classify_leaf,
+    eligible_skill_sources,
+    is_citable_leaf,
+    is_selectable_leaf,
+    lineage_sources,
+    load_policy,
+)
 
 log = logging.getLogger("content_engine")
 
@@ -266,10 +273,15 @@ def _clean_text(value: Any) -> str:
 
 
 def _bullet_text(achievement: dict[str, Any]) -> str:
-    """Extract the display text from an achievement node, preferring audit-improved text."""
-    return _clean_text(
-        achievement.get("suggested_rewrite")
-        or achievement.get("raw_text")
+    """Extract the display text from an achievement node, preferring audit-improved text.
+
+    Rewrites that are raw JSON or carry an unresolved [[...]] marker are ignored.
+    """
+    rewrite = _clean_text(achievement.get("suggested_rewrite"))
+    if rewrite.startswith("{") or "[[" in rewrite:
+        rewrite = ""
+    return rewrite or _clean_text(
+        achievement.get("raw_text")
         or achievement.get("text")
         or achievement.get("achievement")
     )
@@ -294,7 +306,7 @@ def select_bullets(
     candidates: list[tuple[float, int, str, dict[str, Any]]] = []
 
     for idx, achievement in enumerate(role.get("achievements", [])):
-        if achievement.get("needs_review"):
+        if not is_citable_leaf(achievement, role, require_lineage="source_lineage" in achievement):
             continue
         text = _bullet_text(achievement)
         if not text:
@@ -327,7 +339,7 @@ def select_all_bullets(
     all_bullets: list[tuple[float, int, int, str, dict[str, Any]]] = []
     for role_idx, role in enumerate(history.get("roles", [])):
         for ach_idx, achievement in enumerate(role.get("achievements", [])):
-            if achievement.get("needs_review"):
+            if not is_citable_leaf(achievement, role, require_lineage="source_lineage" in achievement):
                 continue
             text = _bullet_text(achievement)
             if not text:
@@ -378,6 +390,8 @@ def select_narratives(
     scored: list[tuple[Any, ...]] = []
 
     for idx, narrative in enumerate(narratives):
+        if not is_citable_leaf(narrative, require_lineage="source_lineage" in narrative):
+            continue
         text = _clean_text(narrative.get("full_text"))
         if not text:
             continue
@@ -562,13 +576,20 @@ def select_skills(
     keyword_scores: dict[str, float],
     max_skills: int = MAX_RESUME_SKILLS,
     trace: SelectionTrace | None = None,
+    eligible_evidence_sources: set[str] | None = None,
 ) -> list[str]:
     """Select and format skills for the resume skills section.
 
     Draws from the skills_inventory and Rosetta Stone community keywords.
-    Prioritises skills that match job ad domain keywords.
+    Prioritises skills that match job ad domain keywords. When
+    ``eligible_evidence_sources`` is given, inventory skills with no citable
+    source are dropped.
     """
-    skills_inventory = taxonomy.get("skills_inventory", [])
+    skills_inventory = [
+        sk for sk in taxonomy.get("skills_inventory", [])
+        if classify_leaf(sk).status == "allow" and not classify_leaf(sk).qc_flags
+        and (eligible_evidence_sources is None or eligible_skill_sources(sk, eligible_evidence_sources))
+    ]
     rosetta_stone = taxonomy.get("rosetta_stone", {})
     keyword_bank = taxonomy.get("keyword_bank", {})
 
@@ -613,9 +634,12 @@ def select_skills(
     unique.sort(key=lambda item: -item[0])
     selected = [item[1] for item in unique[:max_skills]]
     if trace is not None:
+        selected_lower = {s.lower().strip() for s in selected}
         for skill in skills_inventory:
-            if skill.get("skill_name") in selected:
-                trace.add(skill)
+            if (skill.get("skill_name") or "").lower().strip() in selected_lower:
+                trace.source_files.update(
+                    eligible_skill_sources(skill, eligible_evidence_sources)
+                )
     return selected
 
 
@@ -902,7 +926,7 @@ def _extract_grounding_evidence(
         role_title = role.get("role", "")
         for ach_idx, ach in enumerate(role.get("achievements", [])):
             # Checked here as well as in filter_engines(): this text goes to Gemini.
-            if ach.get("needs_review") or not is_selectable_leaf(ach, role):
+            if not is_citable_leaf(ach, role, require_lineage=True):
                 continue
             text = _clean_text(ach.get("raw_text", ""))
             if not text:
@@ -1295,6 +1319,7 @@ def build_ksc_response(
         narratives = [n for n in narratives if id(n) not in used_narratives]
 
     if bank_story is not None:
+        # Never emit optional_line automatically.
         response = {
             "context": bank_story.get("situation", ""),
             "action": bank_story.get("action", ""),
@@ -1374,45 +1399,298 @@ def build_ksc_response(
     return response
 
 
-def _story_skip_reason(story: dict[str, Any]) -> str | None:
-    """Return why a story cannot be assigned automatically, or None if it can."""
-    if story.get("status") != "confirmed":
-        return "not_confirmed"
-    if any("[[" in (story.get(k) or "") for k in ("situation", "action", "result")):
-        return "unresolved_text"
-    if any("NEEDS VALIDATION" in str(f) for f in (story.get("flags") or [])):
-        return "needs_validation"
-    if (story.get("disclosure_tier") or 0) > load_policy()["story_rules"]["max_auto_disclosure_tier"]:
-        return "disclosure_tier"
+_STORY_TIER_ORDER = {"confirmed": 0, "ready_for_targeted_review": 1}
+_PLACEHOLDER_RE = re.compile(r"\[\[|\{\{|[<\[](?:TODO|TBD|FILL|INSERT|PLACEHOLDER)\b", re.IGNORECASE)
+
+
+def _story_emitted_text(story: dict[str, Any]) -> str:
+    return " ".join(str(story.get(k) or "") for k in ("situation", "action", "result")).strip()
+
+
+def _tier2_disclosure_allowed(
+    criterion_text: str,
+    target_role: str = "",
+    job_ad_text: str = "",
+) -> bool:
+    """True when enforceable Tier 2 disclosure guards are satisfied.
+
+    Tier 2 requires either that the criterion asks for lived experience / peer work /
+    cultural competence, or that the role signals an identified or peer role. Job ad
+    text must name one explicitly: "identified risks" or "peer supervision" do not count.
+    """
+    rules = load_policy()["story_rules"]
+    crit_norm = re.sub(r"[-/]", " ", (criterion_text or "").lower())
+    if any(
+        re.search(rf"\b{re.escape(kw.lower())}\b", crit_norm)
+        for kw in rules.get("tier2_criterion_keywords", [])
+    ):
+        return True
+    return any(
+        re.search(rf"\b{re.escape(kw.lower())}\b", re.sub(r"[-/]", " ", (text or "").lower()))
+        for text, key in ((target_role, "tier2_role_keywords"), (job_ad_text, "tier2_job_ad_phrases"))
+        for kw in rules.get(key, [])
+    )
+
+
+def _enforce_story_flags(
+    story: dict[str, Any],
+    emitted_text: str,
+    honest_limitation_count: int = 0,
+) -> str | None:
+    """Enforce applicable story flags on emitted text.
+
+    Returns None when every applicable flag can be machine-verified against
+    ``emitted_text`` (and application state), or a skip reason code if a guard
+    is violated or cannot be enforced automatically.
+    """
+    flags = [str(f).strip() for f in (story.get("flags") or []) if str(f).strip()]
+    if not flags:
+        return None
+
+    low_text = emitted_text.lower()
+    opt_line = str(story.get("optional_line") or "").strip()
+
+    for flag in flags:
+        low_flag = flag.lower()
+
+        # 1. Unresolved validation guard (also checked earlier, kept defensively)
+        if "needs validation" in low_flag:
+            return "needs_validation"
+
+        # 2. General-use prohibition (e.g. S24 TARGETED REVIEW ONLY: Not for general unreviewed use)
+        if "not for general" in low_flag:
+            return "flag_guard_unenforceable"
+
+        # 3. Pairing guard (enforced across application in assign_bank_stories)
+        if low_flag.startswith("pairing guard:"):
+            continue
+
+        # 4. Disclosure guard on optional_line / tier
+        if low_flag.startswith("disclosure guard:") or low_flag.startswith("tier 3:"):
+            if opt_line and opt_line.lower() in low_text:
+                return "flag_guard_violated"
+            if (story.get("disclosure_tier") or 0) >= 3:
+                return "disclosure_tier"
+            continue
+
+        # 5. Honest-limitation cap ("Use at most one honest-limitation story per application.")
+        if "at most one honest-limitation story per application" in low_flag:
+            if honest_limitation_count >= 1:
+                return "flag_guard_violated"
+            continue
+
+        # 6. Attribution guard ("Keep the 15% growth only with the exact attribution '...'")
+        if "keep the 15% growth only with the exact attribution" in low_flag:
+            m = re.search(r"exact attribution ['\"]([^'\"]+)['\"]", flag, re.IGNORECASE)
+            required_phrase = m.group(1).lower() if m else "my manager's portfolio grew by 15%"
+            if "15%" in low_text and required_phrase not in low_text:
+                return "flag_guard_violated"
+            if re.search(r"\b(?:my|own|personal)\s+portfolio\b", low_text):
+                return "flag_guard_violated"
+            if re.search(r"graduate business banker.*\b(?:caused|led to)\b.*project analyst", low_text):
+                return "flag_guard_violated"
+            continue
+
+        # 7. Role-anchor guard ("without using the unconfirmed 'Unknown' Subject Matter Expert...")
+        if low_flag.startswith("role note:"):
+            if "subject matter expert" in low_text:
+                return "flag_guard_violated"
+            continue
+
+        # 8. Exclusions guard ("Excel financial modelling and the source '£' typo are omitted.")
+        if low_flag.startswith("exclusions:"):
+            if "£" in emitted_text or "financial modelling" in low_text or "financial modeling" in low_text:
+                return "flag_guard_violated"
+            continue
+
+        # 9. Evidence boundary guard (S23: Re-Wired v2.0 / cadence / measured outcome)
+        if low_flag.startswith("evidence boundary:"):
+            if "re-wired" in low_text or "rewired" in low_text:
+                return "flag_guard_violated"
+            if "banyule" in low_flag:
+                # S24 style unnamed-service / no-voucher boundary
+                if "banyule" in low_text or "voucher" in low_text or "material aid" in low_text:
+                    return "flag_guard_violated"
+            continue
+
+        # 10. Specific factual/phrasing guards on confirmed stories:
+        if "if you can" in low_flag:
+            # Optional editorial polish note (e.g. "'Asked the right questions' is vague: name one question if you can.")
+            continue
+
+        if "racism was resolved" in low_flag or "future abuse was prevented" in low_flag:
+            if re.search(r"racism\s+was\s+resolved|prevented\s+future\s+abuse|future\s+abuse\s+was\s+prevented", low_text):
+                return "flag_guard_violated"
+            continue
+
+        if "suggested group launching" in low_flag or "never claim it was set up" in low_flag:
+            if re.search(r"\b(?:group|it)\s+was\s+(?:set\s+up|launched|established)\b|\blaunched\s+the\s+group\b", low_text):
+                return "flag_guard_violated"
+            continue
+
+        if "end date: nov 2019" in low_flag and "dec 2019" in low_flag:
+            if re.search(r"\bdec(?:ember)?\s+2019\b", low_text):
+                return "flag_guard_violated"
+            continue
+
+        if "never write 2,000 in the first person" in low_flag:
+            for sent in re.split(r"(?<=[.!?])\s+", emitted_text):
+                s_low = sent.lower()
+                if ("2,000" in s_low or "2000" in s_low) and re.search(r"\b(?:i|my)\b", s_low) and not re.search(r"\b(?:our\s+team|team|we)\b", s_low):
+                    return "flag_guard_violated"
+            continue
+
+        if "never 36 students" in low_flag or "never say 'managed the project'" in low_flag:
+            if re.search(r"\b36\b", low_text) or "managed the project" in low_text:
+                return "flag_guard_violated"
+            continue
+
+        if "use the thesis once, in the opening" in low_flag:
+            if "despite being good at my job" in low_text or "spearheaded" in low_text:
+                return "flag_guard_violated"
+            continue
+
+        if "simulated assessment, not a real client" in low_flag:
+            if not re.search(r"\b(?:simulated|simulation|actors?\s+playing|role[- ]?play|assessed\s+us\s+with\s+actors)\b", low_text):
+                return "flag_guard_violated"
+            continue
+
+        # Generic quoted "never say/claim/write '...'" pattern
+        quoted_bans = re.findall(r"\bnever\s+(?:say|write|claim|use)\s+['\"]([^'\"]+)['\"]", flag, re.IGNORECASE)
+        if quoted_bans:
+            if any(b.lower() in low_text for b in quoted_bans):
+                return "flag_guard_violated"
+            continue
+
+        # Unknown / unstructured flag that cannot be verified automatically
+        return "flag_guard_unenforceable"
+
     return None
+
+
+def _is_honest_limitation_story(story: dict[str, Any]) -> bool:
+    return any(
+        "at most one honest-limitation story per application" in str(f).lower()
+        for f in (story.get("flags") or [])
+    )
+
+
+def _story_skip_reason(story: dict[str, Any]) -> str | None:
+    """Return why a story cannot enter the candidate pool, or None if eligible."""
+    rules = load_policy()["story_rules"]
+    sid = str(story.get("id") or "")
+    if sid in set(rules.get("excluded_ids", [])):
+        return "excluded_story"
+    if story.get("status") not in _STORY_TIER_ORDER:
+        return "not_eligible_status"
+    emitted = _story_emitted_text(story)
+    if not emitted or _PLACEHOLDER_RE.search(emitted):
+        return "unresolved_text"
+    if any("NEEDS VALIDATION" in str(f).upper() for f in (story.get("flags") or [])):
+        return "needs_validation"
+    tier = story.get("disclosure_tier")
+    if tier is not None:
+        if tier >= 3 or tier > rules.get("max_auto_disclosure_tier", 2):
+            return "disclosure_tier"
+        if tier == 1:
+            # Tier 1 (pronouns / First Nations place names) requires org convention guard we cannot verify offline
+            return "disclosure_guard_unenforceable"
+    leaf = classify_leaf(story)
+    if leaf.status != "allow":
+        return leaf.status
+    if leaf.qc_flags:
+        return leaf.qc_flags[0]
+    return None
+
+
+def _story_metadata_tiebreak(
+    story: dict[str, Any],
+    criterion_text: str,
+    competencies: list[str] | None = None,
+) -> tuple[int, int]:
+    """Metadata tie-breaker used ONLY within the same status tier and equal content relevance."""
+    crit_stems = _content_stems(criterion_text)
+    comp_set = {c.lower() for c in (competencies or [])}
+    story_tags = {str(t).lower() for t in (story.get("competency_tags") or []) if t}
+    tag_hits = len(comp_set & story_tags) if comp_set else 0
+    meta_stems = _content_stems(
+        " ".join(
+            str(x)
+            for x in (
+                story.get("title") or "",
+                story.get("role") or "",
+                story.get("organisation_context") or "",
+                *(story.get("competency_tags") or []),
+            )
+            if x
+        )
+    )
+    meta_overlap = len(crit_stems & meta_stems)
+    return (tag_hits, meta_overlap)
 
 
 def assign_bank_stories(
     criteria_texts: list[str],
     answer_bank: list[dict[str, Any]],
     trace: SelectionTrace | None = None,
+    *,
+    target_role: str = "",
+    job_ad_text: str = "",
+    application_story_ids: set[str] | None = None,
 ) -> list[dict[str, Any] | None]:
-    """Assign at most one confirmed answer-bank story to each criterion.
+    """Assign at most one eligible answer-bank story to each criterion.
 
-    Relevance is the same IDF overlap used for curated narratives, over each
-    story's ``answers`` keywords plus its situation, action and result. Pairs
-    are assigned strongest first across all criteria, so a weak early match
-    cannot take a story a later criterion matches better. No story is reused;
-    a criterion with no story scoring above 0 gets None.
-
-    Stories above ``max_auto_disclosure_tier`` (config/lineage_policy.json) are
-    never assigned: disclosure is an explicit choice for each application.
+    Rules enforced:
+    - Content relevance threshold (``min_selection_stems`` / IDF score > 0) preserved.
+    - Eligible ``confirmed`` stories outrank ``ready_for_targeted_review`` stories.
+    - Metadata (competency_tags, title, role, organisation_context) breaks ties ONLY
+      within a status tier at equal content relevance.
+    - Excludes ``S24`` and ``disclosure_tier >= 3`` by default; allows Tier 2 only
+      when enforceable disclosure guards hold for the criterion/role.
+    - Enforces applicable flags on emitted text; skips stories whose guard fails or
+      cannot be enforced.
+    - Never pairs ``S23`` with ``S7`` or ``S8`` across the application.
     """
     picks: list[dict[str, Any] | None] = [None] * len(criteria_texts)
-    pool = []
+    rules = load_policy()["story_rules"]
+    forbidden_pairs = [
+        (str(a), str(b)) for a, b in rules.get("forbidden_pairs", [])
+    ]
+    any_tier2_allowed = any(
+        _tier2_disclosure_allowed(text, target_role=target_role, job_ad_text=job_ad_text)
+        for text in criteria_texts
+    )
+    pool: list[dict[str, Any]] = []
+    skipped_seen: set[tuple[str, str]] = set()
+
+    def record_skip(sid: str, reason: str) -> None:
+        if trace is not None and (sid, reason) not in skipped_seen:
+            skipped_seen.add((sid, reason))
+            trace.stories_skipped.append({"id": sid, "reason": reason})
+
     for story in answer_bank:
+        sid = str(story.get("id") or "")
         reason = _story_skip_reason(story)
-        if reason is None:
-            pool.append(story)
-        elif trace is not None:
-            trace.stories_skipped.append({"id": str(story.get("id")), "reason": reason})
+        if reason is not None:
+            record_skip(sid, reason)
+            continue
+        if (story.get("disclosure_tier") or 0) == 2 and not any_tier2_allowed:
+            record_skip(sid, "disclosure_tier")
+            continue
+        # Pre-check static flag enforceability on emitted text before pool IDF calculation
+        static_flag_reason = _enforce_story_flags(
+            story,
+            _story_emitted_text(story),
+            honest_limitation_count=0,
+        )
+        if static_flag_reason is not None:
+            record_skip(sid, static_flag_reason)
+            continue
+        pool.append(story)
+
     if not pool:
         return picks
+
     story_stems = [
         _content_stems(" ".join([
             *s.get("answers", []), s.get("situation", ""), s.get("action", ""), s.get("result", ""),
@@ -1420,17 +1698,72 @@ def assign_bank_stories(
         for s in pool
     ]
     min_stems = _matching_rules().get("min_selection_stems", 2)
-    pairs = [
-        (-score, c_idx, s_idx)
-        for c_idx, text in enumerate(criteria_texts)
-        for s_idx, score in enumerate(_idf_relevance(_content_stems(text), story_stems, min_stems))
-        if score > 0
-    ]
+    parsed_comps = [_build_criterion(text).get("extracted_competencies", []) for text in criteria_texts]
+
+    # Candidate pairs meeting the content relevance threshold (score > 0).
+    # Sort order:
+    # 1. status tier ascending (confirmed=0 outranks ready_for_targeted_review=1)
+    # 2. content relevance descending (-round(score, 6))
+    # 3. metadata tie-breaker descending (only breaks ties within tier + equal score)
+    # 4. criterion index, pool index for determinism
+    pairs: list[tuple[int, float, int, int, int, int]] = []
+    tier2_blocked_candidates: dict[str, bool] = {}
+
+    for c_idx, text in enumerate(criteria_texts):
+        scores = _idf_relevance(_content_stems(text), story_stems, min_stems)
+        tier2_ok = _tier2_disclosure_allowed(text, target_role=target_role, job_ad_text=job_ad_text)
+        for s_idx, score in enumerate(scores):
+            if score <= 0:
+                continue
+            story = pool[s_idx]
+            sid = str(story.get("id") or "")
+            if (story.get("disclosure_tier") or 0) == 2 and not tier2_ok:
+                tier2_blocked_candidates.setdefault(sid, False)
+                continue
+            if (story.get("disclosure_tier") or 0) == 2 and tier2_ok:
+                tier2_blocked_candidates[sid] = True
+            status_rank = _STORY_TIER_ORDER[story["status"]]
+            tag_hits, meta_overlap = _story_metadata_tiebreak(story, text, parsed_comps[c_idx])
+            pairs.append((status_rank, -round(score, 6), -tag_hits, -meta_overlap, c_idx, s_idx))
+
+    for sid, any_ok in tier2_blocked_candidates.items():
+        if not any_ok:
+            record_skip(sid, "disclosure_tier")
+
     taken: set[int] = set()
-    for _, c_idx, s_idx in sorted(pairs):
-        if picks[c_idx] is None and s_idx not in taken:
-            picks[c_idx] = pool[s_idx]
-            taken.add(s_idx)
+    chosen_ids: set[str] = set(application_story_ids or set())
+    honest_limitation_used = 0
+
+    def conflicts_with_chosen(sid: str) -> bool:
+        for a, b in forbidden_pairs:
+            if (sid == a and b in chosen_ids) or (sid == b and a in chosen_ids):
+                return True
+        return False
+
+    for _, _, _, _, c_idx, s_idx in sorted(pairs):
+        if picks[c_idx] is not None or s_idx in taken:
+            continue
+        story = pool[s_idx]
+        sid = str(story.get("id") or "")
+        if conflicts_with_chosen(sid):
+            record_skip(sid, "pairing_conflict")
+            continue
+        flag_reason = _enforce_story_flags(
+            story,
+            _story_emitted_text(story),
+            honest_limitation_count=honest_limitation_used,
+        )
+        if flag_reason is not None:
+            record_skip(sid, flag_reason)
+            continue
+        picks[c_idx] = story
+        taken.add(s_idx)
+        chosen_ids.add(sid)
+        if application_story_ids is not None:
+            application_story_ids.add(sid)
+        if _is_honest_limitation_story(story):
+            honest_limitation_used += 1
+
     return picks
 
 
@@ -1451,7 +1784,7 @@ def _select_support_bullets(
 
     for role_idx, role in enumerate(history.get("roles", [])):
         for ach_idx, achievement in enumerate(role.get("achievements", [])):
-            if achievement.get("needs_review"):
+            if not is_citable_leaf(achievement, role, require_lineage="source_lineage" in achievement):
                 continue
             text = _bullet_text(achievement)
             if not text:

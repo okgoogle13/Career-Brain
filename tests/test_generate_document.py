@@ -69,8 +69,8 @@ SAMPLE_HISTORY = {
             "fingerprint": "fp2",
             "company": "Royal Bank of Scotland",
             "role": "Project Manager",
-            "start_date": "Mar 2015",
-            "end_date": "Dec 2018",
+            "start_date": "Apr 2015",
+            "end_date": "Feb 2016",
             "domain_archetypes": ["project_management", "corporate_finance"],
             "achievements": [
                 {
@@ -1585,13 +1585,27 @@ class AnswerBankTests(unittest.TestCase):
 
     def test_disclosure_stories_are_skipped_and_reported(self):
         from content_engine import SelectionTrace, assign_bank_stories
-        for tier in (1, 2, 3):
+        for tier, expected_reason in (
+            (1, "disclosure_guard_unenforceable"),
+            (2, "disclosure_tier"),
+            (3, "disclosure_tier"),
+        ):
             with self.subTest(tier=tier):
                 trace = SelectionTrace()
                 story = {**_bank_story("A"), "disclosure_tier": tier}
                 picks = assign_bank_stories([HARM_CRITERION["criterion_text"]], [story], trace)
                 self.assertEqual(picks, [None])
-                self.assertEqual(trace.stories_skipped, [{"id": "A", "reason": "disclosure_tier"}])
+                self.assertEqual(trace.stories_skipped, [{"id": "A", "reason": expected_reason}])
+        # Tier 2 IS allowed when enforceable disclosure guards hold (e.g. lived experience criterion)
+        trace_allowed = SelectionTrace()
+        story_t2 = {**_bank_story("A"), "disclosure_tier": 2}
+        picks_t2 = assign_bank_stories(
+            ["Demonstrated lived experience in harm reduction and needle syringe programs"],
+            [story_t2, _bank_story("B")],
+            trace_allowed,
+        )
+        self.assertEqual(picks_t2, [story_t2])
+        self.assertEqual(trace_allowed.stories_skipped, [])
 
 
 def _leaf(text: str, lineage: str = "own_resume.txt", **extra) -> dict:
@@ -1658,8 +1672,8 @@ class LineageGuardWiringTests(unittest.TestCase):
     def test_excluded_leaves_never_reach_output_and_exit_is_zero(self):
         expected = {
             "resume": ["own_resume.txt"],
-            "cover_letter": ["STAR_own.txt", "hook_own.txt"],
-            "ksc": ["STAR_own.txt", "own_resume.txt"],
+            "cover_letter": ["own_resume.txt"],
+            "ksc": ["own_resume.txt"],
         }
         for doc_type, sources in expected.items():
             with self.subTest(doc_type=doc_type):
@@ -1667,44 +1681,366 @@ class LineageGuardWiringTests(unittest.TestCase):
                 self.assertEqual(code, 0, report["warnings"])
                 self.assertEqual(report["source_files_used"], sources)
                 text = " ".join(values.values())
-                for marker in ("BLOCKED", "QUARANTINED", "UNREVIEWED", "over 400", "Ghost Role"):
+                for marker in ("BLOCKED", "QUARANTINED", "UNREVIEWED", "over 400", "Ghost Role", "hook text", "STAR text"):
                     self.assertNotIn(marker, text)
-                self.assertEqual(report["qc_conflict"], {"label": "conflicting", "qc1": 0, "qc2": 1})
+                self.assertEqual(report["qc_conflict"]["label"], "conflicting")
+                self.assertEqual(report["qc_conflict"]["qc1"], 0)
+                self.assertEqual(report["qc_conflict"]["qc2"], 1)
                 self.assertEqual(report["lineage_exclusions"]["provenance_unconfirmed"], 1)
                 self.assertEqual(report["lineage_exclusions"]["roles_dropped"], 1)
+                self.assertEqual(report["lineage_exclusions"]["curated_narrative_excluded"], 4)
                 self.assertEqual(report["needs_review_exclusions_count"], 1)
+                self.assertEqual(report["unvetted_narratives_used"], 0)
+                self.assertFalse(report["non_dry_run_gate_cleared"])
 
     def test_blocked_tags_do_not_shape_summary(self):
         _, _, values = self._run("resume")
         self.assertNotIn("zz tainted", values["{{PROFESSIONAL_SUMMARY}}"].lower())
 
-    def test_unvetted_narrative_use_is_reported(self):
-        _, letter, _ = self._run("cover_letter")
-        self.assertEqual(letter["unvetted_narratives_used"], 2)
-        _, ksc, _ = self._run("ksc")
-        self.assertEqual(ksc["unvetted_narratives_used"], 1)
-        self.assertIn("criterion_1_unvetted_narrative", ksc["warnings"])
+    def test_curated_narratives_are_never_used_as_factual_evidence(self):
+        _, letter, letter_vals = self._run("cover_letter")
+        self.assertEqual(letter["unvetted_narratives_used"], 0)
+        self.assertIn("Supported 12 clients", letter_vals["{{EVIDENCE_PARAGRAPH_1}}"])
+        _, ksc, ksc_vals = self._run("ksc")
+        self.assertEqual(ksc["unvetted_narratives_used"], 0)
+        self.assertEqual(ksc_vals["{{KSC_1_CONTEXT}}"], "")
+        self.assertNotIn("criterion_1_unvetted_narrative", ksc["warnings"])
 
-    def test_story_guard_uses_reason_codes_only(self):
+    def test_story_guard_enforces_flags_and_reports_reason_codes_only(self):
         import json
-        story = {**_bank_story("A"), "answers": ["housing tenancy support"], "flags": ["SENSITIVE detail"]}
-        for sid, conflict in (("S9", True), ("S12", True), ("S14", True), ("S2", False)):
+        # Enforceable flag passes and emits reason code without leaking SENSITIVE text
+        enforceable = {
+            **_bank_story("A"),
+            "answers": ["housing tenancy support"],
+            "flags": ["Never say 'SENSITIVE forbidden phrase'."],
+        }
+        for sid, conflict in (("S9", False), ("S12", True), ("S14", True), ("S2", False)):
             with self.subTest(sid=sid):
-                code, report, _ = self._run("ksc", [{**story, "id": sid}, _bank_story("B")])
+                code, report, _ = self._run("ksc", [{**enforceable, "id": sid}, _bank_story("B")])
                 self.assertEqual(code, 0)
                 self.assertIn(f"criterion_1_story_guard:{sid}:has_flags", report["warnings"])
                 self.assertEqual(f"criterion_1_story_guard:{sid}:status_conflict" in report["warnings"], conflict)
+                self.assertEqual(sid in report["status_conflicts"], conflict)
                 self.assertNotIn("SENSITIVE", json.dumps(report))
                 self.assertIn("synthetic", report["source_files_used"])
                 self.assertEqual(report["unvetted_narratives_used"], 0)
 
+        # Unenforceable flag skips the story and records reason code without leaking flag text
+        unenforceable = {
+            **_bank_story("A"),
+            "id": "S2",
+            "answers": ["housing tenancy support"],
+            "flags": ["SENSITIVE unstructured manual constraint"],
+        }
+        code, report, vals = self._run("ksc", [unenforceable])
+        self.assertEqual(code, 0)
+        self.assertEqual(vals["{{KSC_1_CONTEXT}}"], "")
+        self.assertEqual(report["stories_skipped"], [{"id": "S2", "reason": "flag_guard_unenforceable"}])
+        self.assertNotIn("SENSITIVE", json.dumps(report))
+
     def test_grounding_evidence_is_filtered_directly(self):
         # Dry runs never call this function, so main() tests cannot cover it.
         from content_engine import _extract_grounding_evidence
-        evidence = _extract_grounding_evidence(self.HISTORY, ["housing"])
+        history_with_missing = {
+            "roles": [
+                *self.HISTORY["roles"],
+                {"company": "No Lineage Org", "role": "Worker", "start_date": "Jan 2021", "end_date": "Dec 2021",
+                 "achievements": [{"raw_text": "Supported housing clients without lineage", "domain_tags": ["housing"]}]},
+            ]
+        }
+        evidence = _extract_grounding_evidence(history_with_missing, ["housing"])
         self.assertEqual(
             evidence, "- [Example Housing / Support Worker] Supported 12 clients to keep their housing tenancy",
         )
+
+    def test_legacy_v1_builder_rejects_blocked_qc_and_curated_narratives(self):
+        history = {"roles": [
+            {"company": "Coutts", "role": "Analyst", "start_date": "Mar 2016", "end_date": "Sep 2018",
+             "achievements": [_leaf("QC1 tainted bullet")]},
+            {"company": "Example Housing", "role": "Worker", "start_date": "Jan 2021", "end_date": "Dec 2022",
+             "achievements": [
+                 _leaf("Blocked bullet", "free_copy.docx"),
+                 _leaf("Conducted over 400 intakes"),
+                 _leaf("Clean legacy bullet"),
+             ]},
+        ]}
+        values, _ = build_placeholder_values(
+            template="resume", target_role="Support Worker", history=history, narratives={"narratives": []},
+        )
+        self.assertEqual(values["{{BULLET_1}}"], "Clean legacy bullet")
+        self.assertEqual(values["{{BULLET_2}}"], "")
+
+        with self.assertRaises(DocumentGenerationError):
+            build_placeholder_values(
+                template="cover_letter",
+                target_role="Support Worker",
+                history={"roles": []},
+                narratives={"narratives": [{"full_text": "Unvetted narrative", "source_lineage": "n.txt", "vetted": False}]},
+                summary="Summary",
+            )
+
+    def test_mixed_source_skill_reports_only_citable_history_sources(self):
+        taxonomy = {"rosetta_stone": {}, "keyword_bank": {}, "skills_inventory": [
+            {"skill_name": "Tenancy Support",
+             "source_lineage": ["own_resume.txt", "non_citable_guide.md", "free_copy.docx", "cv_template.doc"]},
+        ]}
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            import json
+            import generate_document as gd
+            from unittest.mock import patch
+            for name, data in ((gd.HISTORY_FILE, self.HISTORY), (gd.NARRATIVES_FILE, self.NARRATIVES),
+                               (gd.TAXONOMY_FILE, taxonomy), ("bank.json", {"stories": []})):
+                (tmp / name).write_text(json.dumps(data), encoding="utf-8")
+            with patch.object(gd, "ANSWER_BANK_PATH", tmp / "bank.json"):
+                code = gd.main([
+                    "--type", "resume", "--target", "Worker at Org", "--dry-run",
+                    "--output-dir", str(tmp), "--out-report", str(tmp / "report.json"),
+                    "--user-config", str(ENGINE_FIXTURES / "user_config.fixture.json"),
+                ])
+            report = json.loads((tmp / "report.json").read_text(encoding="utf-8"))
+        finally:
+            shutil.rmtree(tmp)
+        self.assertEqual(code, 0)
+        self.assertEqual(report["source_files_used"], ["own_resume.txt"])
+
+    def test_story_ranking_tiers_tiebreak_optional_line_s24_and_pairing(self):
+        from content_engine import SelectionTrace, assign_bank_stories
+        # 1. Eligible confirmed outranks ready_for_targeted_review even when review story has more keyword overlap
+        confirmed = {
+            **_bank_story("A"), "id": "S2", "status": "confirmed",
+            "answers": ["harm reduction", "needle"],
+            "optional_line": "OPTIONAL SECRET LINE",
+        }
+        review_stronger = {
+            **_bank_story("A"), "id": "S21", "status": "ready_for_targeted_review",
+            "answers": ["harm reduction", "needle syringe program", "safer use"],
+        }
+        distractor = _bank_story("B")
+        picks = assign_bank_stories([HARM_CRITERION["criterion_text"]], [review_stronger, confirmed, distractor])
+        self.assertEqual(picks[0]["id"], "S2")
+
+        # 2. optional_line is never emitted in KSC response
+        resp = build_ksc_response(HARM_CRITERION, [], {"roles": []}, {}, set(), picks[0], use_llm=False)
+        self.assertNotIn("OPTIONAL SECRET LINE", " ".join(str(v) for v in resp.values()))
+
+        # 3. Metadata breaks ties ONLY within a tier (same status + equal content stems)
+        c_no_meta = {**_bank_story("A"), "id": "S3", "competency_tags": []}
+        c_with_meta = {**_bank_story("A"), "id": "S4", "competency_tags": ["lived_experience"], "title": "Needle syringe"}
+        tie_picks = assign_bank_stories(
+            ["Demonstrated lived experience in harm reduction and needle syringe programs"],
+            [c_no_meta, c_with_meta, distractor],
+        )
+        self.assertEqual(tie_picks[0]["id"], "S4")
+
+        # 4. S24 is excluded by default; placeholder [[...]] is rejected
+        s24 = {**_bank_story("A"), "id": "S24", "status": "ready_for_targeted_review"}
+        placeholder_story = {**_bank_story("A"), "id": "S15", "result": "Outcome [[TBD]]"}
+        tr_excl = SelectionTrace()
+        excl_picks = assign_bank_stories([HARM_CRITERION["criterion_text"]], [s24, placeholder_story, distractor], tr_excl)
+        self.assertEqual(excl_picks, [None])
+        self.assertIn({"id": "S24", "reason": "excluded_story"}, tr_excl.stories_skipped)
+        self.assertIn({"id": "S15", "reason": "unresolved_text"}, tr_excl.stories_skipped)
+
+        # 5. Never pair S23 with S7 or S8 across the application (within KSC and via application_story_ids)
+        s7 = {
+            **_bank_story("A"), "id": "S7", "status": "confirmed", "disclosure_tier": 2,
+            "answers": ["lived experience", "cultural responsiveness"],
+            "situation": "Facilitated peer support group.",
+            "action": "Shared lived experience with cultural responsiveness.",
+            "result": "Participant engaged.",
+        }
+        s23 = {
+            **_bank_story("A"), "id": "S23", "status": "ready_for_targeted_review",
+            "answers": ["dual diagnosis", "co-occurring"],
+            "situation": "Facilitated peer group.",
+            "action": "Addressed dual diagnosis and co-occurring needs.",
+            "result": "Group discussed mental health.",
+        }
+        tr_pair = SelectionTrace()
+        pair_picks = assign_bank_stories(
+            [
+                "Understanding of dual diagnosis and co-occurring needs",
+                "Demonstrated lived experience and cultural responsiveness in peer work",
+            ],
+            [s23, s7, distractor],
+            tr_pair,
+            target_role="Peer Worker",
+        )
+        picked_ids = {p["id"] for p in pair_picks if p is not None}
+        self.assertIn("S7", picked_ids)
+        self.assertNotIn("S23", picked_ids)
+        self.assertIn({"id": "S23", "reason": "pairing_conflict"}, tr_pair.stories_skipped)
+
+        app_ids = {"S8"}
+        tr_app = SelectionTrace()
+        app_picks = assign_bank_stories(
+            ["Understanding of dual diagnosis and co-occurring needs"],
+            [s23, distractor],
+            tr_app,
+            application_story_ids=app_ids,
+        )
+        self.assertEqual(app_picks, [None])
+        self.assertIn({"id": "S23", "reason": "pairing_conflict"}, tr_app.stories_skipped)
+
+    def test_non_dry_run_gate_blocks_when_block_leaves_exist_and_clears_when_zero(self):
+        import json
+        from unittest.mock import patch
+        import generate_document as gd
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            # Blocked engine -> non-dry-run exits 2 before touching Google services
+            for name, data in ((gd.HISTORY_FILE, self.HISTORY), (gd.NARRATIVES_FILE, {"narratives": []}),
+                               (gd.TAXONOMY_FILE, {"skills_inventory": []}), ("bank.json", {"stories": []})):
+                (tmp / name).write_text(json.dumps(data), encoding="utf-8")
+            with patch.object(gd, "ANSWER_BANK_PATH", tmp / "bank.json"), \
+                    patch.object(gd, "build_google_services", side_effect=AssertionError("Google called despite gate")):
+                code_blocked = gd.main([
+                    "--type", "resume", "--target", "Worker at Org",
+                    "--output-dir", str(tmp), "--out-report", str(tmp / "rep_blocked.json"),
+                    "--user-config", str(ENGINE_FIXTURES / "user_config.fixture.json"),
+                ])
+            self.assertEqual(code_blocked, 2)
+
+            # Zero-block engine -> gate clears and reaches mocked Google services
+            clean_hist = {"roles": [
+                {"company": "Example Housing", "role": "Worker", "start_date": "Jan 2021", "end_date": "Present",
+                 "achievements": [_leaf("Supported 12 clients in housing tenancy")]}
+            ]}
+            (tmp / gd.HISTORY_FILE).write_text(json.dumps(clean_hist), encoding="utf-8")
+            docs_svc, drive_svc = MagicMock(), MagicMock()
+            drive_svc.files().copy().execute.return_value = {"id": "DOC1", "webViewLink": "https://example.invalid/DOC1"}
+            docs_svc.documents().get().execute.return_value = {"body": {"content": []}}
+            with patch.object(gd, "ANSWER_BANK_PATH", tmp / "bank.json"), \
+                    patch.object(gd, "build_google_services", return_value=(docs_svc, drive_svc)):
+                code_clean = gd.main([
+                    "--type", "resume", "--target", "Worker at Org",
+                    "--output-dir", str(tmp), "--out-report", str(tmp / "rep_clean.json"),
+                    "--user-config", str(ENGINE_FIXTURES / "user_config.fixture.json"),
+                ])
+            rep_clean = json.loads((tmp / "rep_clean.json").read_text(encoding="utf-8"))
+            self.assertEqual(code_clean, 0)
+            self.assertTrue(rep_clean["non_dry_run_gate_cleared"])
+        finally:
+            shutil.rmtree(tmp)
+
+    def test_advisories_do_not_mask_fatal_warnings_and_empty_sections_prune_at_render(self):
+        from generate_document import prune_empty_sections_requests
+        # 1. prune_empty_sections_requests hides empty sections (heading + empty children) and bare "-" bullets
+        doc = {
+            "body": {
+                "content": [
+                    {"startIndex": 1, "endIndex": 8, "paragraph": {
+                        "paragraphStyle": {"namedStyleType": "HEADING_1"},
+                        "elements": [{"textRun": {"content": "SKILLS\n"}}],
+                    }},
+                    {"startIndex": 8, "endIndex": 19, "paragraph": {
+                        "paragraphStyle": {"namedStyleType": "NORMAL_TEXT"},
+                        "elements": [{"textRun": {"content": ", , , , , \n"}}],
+                    }},
+                    {"startIndex": 19, "endIndex": 30, "paragraph": {
+                        "paragraphStyle": {"namedStyleType": "HEADING_1"},
+                        "elements": [{"textRun": {"content": "EXPERIENCE\n"}}],
+                    }},
+                    {"startIndex": 30, "endIndex": 37, "paragraph": {
+                        "paragraphStyle": {"namedStyleType": "HEADING_2"},
+                        "elements": [{"textRun": {"content": "Worker\n"}}],
+                    }},
+                    {"startIndex": 37, "endIndex": 48, "paragraph": {
+                        "paragraphStyle": {"namedStyleType": "NORMAL_TEXT"},
+                        "elements": [{"textRun": {"content": "- Did work\n"}}],
+                    }},
+                    {"startIndex": 48, "endIndex": 51, "paragraph": {
+                        "paragraphStyle": {"namedStyleType": "NORMAL_TEXT"},
+                        "elements": [{"textRun": {"content": "- \n"}}],
+                    }},
+                    {"startIndex": 51, "endIndex": 66, "paragraph": {
+                        "paragraphStyle": {"namedStyleType": "HEADING_1"},
+                        "elements": [{"textRun": {"content": "CERTIFICATIONS\n"}}],
+                    }},
+                    {"startIndex": 66, "endIndex": 67, "paragraph": {
+                        "paragraphStyle": {"namedStyleType": "NORMAL_TEXT"},
+                        "elements": [{"textRun": {"content": "\n"}}],
+                    }},
+                ]
+            }
+        }
+        reqs = prune_empty_sections_requests(doc)
+        # Ranges deleted in descending order, preserving final trailing newline at index 66..67
+        self.assertEqual(reqs, [
+            {"deleteContentRange": {"range": {"startIndex": 48, "endIndex": 66}}},
+            {"deleteContentRange": {"range": {"startIndex": 1, "endIndex": 19}}},
+        ])
+
+        # 2. Fatal warning alongside advisories still exits 1
+        import json
+        from unittest.mock import patch
+        import generate_document as gd
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            clean_hist = {"roles": [
+                {"company": "Example Housing", "role": "Worker", "start_date": "Jan 2021", "end_date": "Present",
+                 "achievements": [_leaf("Supported 12 clients in housing tenancy")]}
+            ]}
+            for name, data in ((gd.HISTORY_FILE, clean_hist), (gd.NARRATIVES_FILE, {"narratives": []}),
+                               (gd.TAXONOMY_FILE, {"skills_inventory": []}),
+                               ("bank.json", {"stories": [{**_bank_story("A"), "id": "S12"}]})):
+                (tmp / name).write_text(json.dumps(data), encoding="utf-8")
+            docs_svc, drive_svc = MagicMock(), MagicMock()
+            drive_svc.files().copy().execute.return_value = {"id": "DOC1", "webViewLink": "https://example.invalid/DOC1"}
+            docs_svc.documents().get().execute.return_value = {
+                "body": {"content": [{"startIndex": 1, "endIndex": 20, "paragraph": {
+                    "elements": [{"textRun": {"content": "Leftover {{UNRESOLVED_TOKEN}}\n"}}]
+                }}]}
+            }
+            with patch.object(gd, "ANSWER_BANK_PATH", tmp / "bank.json"), \
+                    patch.object(gd, "build_google_services", return_value=(docs_svc, drive_svc)):
+                code_fatal = gd.main([
+                    "--type", "ksc", "--target", "Worker at Org",
+                    "--criteria", "1. Harm reduction and needle syringe programs.",
+                    "--output-dir", str(tmp), "--out-report", str(tmp / "rep_fatal.json"),
+                    "--user-config", str(ENGINE_FIXTURES / "user_config.fixture.json"),
+                ])
+            self.assertEqual(code_fatal, 1)
+        finally:
+            shutil.rmtree(tmp)
+
+    def test_malformed_rewrites_fall_back_to_raw_text(self):
+        from content_engine import _bullet_text
+        for rewrite in ('{ "context": "Truncated', "Led work at [[NEEDS_REVIEW: org]]"):
+            self.assertEqual(_bullet_text(_leaf("Raw bullet", suggested_rewrite=rewrite)), "Raw bullet")
+        self.assertEqual(_bullet_text(_leaf("Raw bullet", suggested_rewrite="Clean rewrite")), "Clean rewrite")
+
+    def test_skills_without_citable_source_are_dropped(self):
+        from content_engine import SelectionTrace
+        taxonomy = {"skills_inventory": [
+            {"skill_name": "Backed", "source_lineage": ["own.txt", "guide.txt"]},
+            {"skill_name": "Unbacked", "source_lineage": ["guide.txt"]},
+        ]}
+        trace = SelectionTrace()
+        self.assertEqual(select_skills(taxonomy, {}, trace=trace, eligible_evidence_sources={"own.txt"}), ["Backed"])
+        self.assertEqual(trace.source_files, {"own.txt"})
+        self.assertEqual(select_skills(taxonomy, {}, eligible_evidence_sources=set()), [])
+
+    def test_tier2_gate_ignores_generic_job_ad_wording(self):
+        from content_engine import _tier2_disclosure_allowed
+        for ad in ("Respond to identified risks.", "Identified needs are met.", "Peer supervision provided."):
+            self.assertFalse(_tier2_disclosure_allowed("Communication skills", "Support Worker", ad), ad)
+        self.assertTrue(_tier2_disclosure_allowed("Communication skills", "Support Worker", "This is an identified role."))
+        self.assertTrue(_tier2_disclosure_allowed("Communication skills", "Peer Worker", ""))
+
+    def test_resume_and_cover_letter_prose_is_voice_scanned(self):
+        from generate_document import load_ats_rules
+        phrase = load_ats_rules()["vocabulary"]["banned_phrases"][0]
+        history = {"roles": [{"company": "Example Housing", "role": "Worker", "start_date": "Jan 2021",
+                              "end_date": "Present", "achievements": [_leaf(f"Work with {phrase} for 12 clients")]}]}
+        for doc_type in (DocumentType.RESUME, DocumentType.COVER_LETTER):
+            with self.subTest(doc_type=doc_type):
+                _, _, warnings = build_placeholder_values_v2(
+                    config=GenerationConfig(doc_type=doc_type, target_role="Worker at Org"),
+                    history=history, narratives={}, taxonomy={}, user_config={},
+                )
+                self.assertIn(f"banned_phrase_detected: '{phrase}'", warnings)
 
 
 if __name__ == "__main__":

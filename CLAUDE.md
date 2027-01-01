@@ -43,6 +43,7 @@
 - Pipeline code: `pipeline/`; Phase 5 document tooling: `tools/`; runtime configuration: `config/`; Google Docs themes: `templates/`; agent skills: `.claude/skills/`.
 - Full architecture, schemas, and phase design: `docs/manifesto.md`.
 - Three generated engines: `database/career_history_enriched.json`, `database/ksc_curated.json`, `database/skills_and_taxonomy.json`.
+- `compile_brain.py` writes only the base files (`career_history.json`, `ksc_and_narratives.json`, `skills_and_taxonomy.json`); Phases 3–4 derive `ksc_curated.json` and `career_history_enriched.json` from them. After `audit_and_repair_database.py --write`, run `compile_brain.py` before Phase 3 or 4: `inject_metrics.py` enforces this, but `curate_narratives.py --write` does not and overwrites unmerged audit fields.
 - `source_lineage` is mandatory on every database node.
 - `needs_review` is pipeline-managed; never remove it manually.
 - `database/parsing_errors.log` is truncated by `pipeline/normalize_vault.py` and appended by later phases as `### run_id=` blocks via `pipeline/engine_io.py` when errors occur; an approved run must add no new `### run_id=` error block (and leaves the log empty after a clean Phase 1 rebuild).

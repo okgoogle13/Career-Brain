@@ -28,9 +28,36 @@
       }
     ]
   },
-  "qc2_regex": ["\\bover (?:400|four hundred)\\b", "\\b400\\+"],
+  "qc2_regex": ["\\bover 400\\b", "\\bfour hundred\\b", "\\b400\\+"],
   "story_rules": {
-    "max_auto_disclosure_tier": 0,
-    "status_conflict_ids": ["S9", "S12", "S14"]
+    "max_auto_disclosure_tier": 2,
+    "excluded_ids": ["S24"],
+    "status_conflict_ids": ["S12", "S14"],
+    "forbidden_pairs": [["S23", "S7"], ["S23", "S8"]],
+    "tier2_criterion_keywords": [
+      "lived experience",
+      "living experience",
+      "peer work",
+      "peer support",
+      "peer worker",
+      "peer facilitator",
+      "cultural competence",
+      "cultural responsiveness",
+      "cultural safety",
+      "cultural humility",
+      "intersectionality",
+      "cald",
+      "identified role",
+      "identified position"
+    ],
+    "tier2_role_keywords": [
+      "peer",
+      "lived experience",
+      "identified"
+    ],
+    "tier2_job_ad_phrases": [
+      "identified role",
+      "identified position"
+    ]
   }
 }

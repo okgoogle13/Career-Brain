@@ -21,8 +21,9 @@ BASE = Path(__file__).parent.parent
 POLICY_PATH = BASE / "config" / "lineage_policy.json"
 REDACTION_PATH = BASE / "config" / "redaction_patterns.json"
 
-TEXT_FIELDS = ("raw_text", "suggested_rewrite", "full_text", "text", "achievement")
-SELECTABLE_STATUSES = ("allow", "missing_lineage")
+ORIGINAL_TEXT_FIELDS = ("raw_text", "full_text", "text", "achievement", "situation", "action", "result")
+REWRITE_TEXT_FIELDS = ("suggested_rewrite",)
+TEXT_FIELDS = (*ORIGINAL_TEXT_FIELDS, *REWRITE_TEXT_FIELDS)
 MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
 REASON_LABELS = {"quarantine": "provenance_unconfirmed"}
 
@@ -51,9 +52,10 @@ def _qc2_re() -> re.Pattern[str]:
 
 
 def lineage_sources(item: dict[str, Any]) -> list[str]:
-    """Return ``source_lineage`` as a list, whether stored as str or list[str]."""
+    """Return ``source_lineage`` as a list of non-empty strings."""
     lineage = item.get("source_lineage") or []
-    return [s for s in ([lineage] if isinstance(lineage, str) else lineage) if s]
+    raw = [lineage] if isinstance(lineage, str) else lineage
+    return [s.strip() for s in raw if isinstance(s, str) and s.strip()]
 
 
 @lru_cache(maxsize=None)
@@ -61,6 +63,7 @@ def classify_source(source: str) -> str:
     """Classify one lineage string as block, quarantine or allow."""
     policy = load_policy()
     name = re.sub(r"[_-]", " ", source.lower())
+    name = " ".join(name.split())
     if any(s in name for s in policy["block_literals"]) or any(
         re.search(p, name) for p in policy["block_regex"]
     ):
@@ -94,14 +97,35 @@ def _role_conflicts(role: dict[str, Any]) -> bool:
         return False
     limit = _month_index(qc1["latest_role_end"])
     dates = (_month_index(role.get("start_date")), _month_index(role.get("end_date")))
-    return any(d is not None and d > limit for d in dates)
+    return any(d is not None and limit is not None and d > limit for d in dates)
+
+
+def _qc_hits_in_text(text: str, employer_context: str = "") -> set[str]:
+    """Return {'qc1', 'qc2'} hits found in a text string (plus employer context)."""
+    if not text:
+        return set()
+    qc1 = load_policy()["qc1"]
+    hits: set[str] = set()
+    has_year = bool(re.search(rf"\b{re.escape(qc1['text_year'])}\b", text))
+    has_employer = bool(
+        re.search(qc1["employer_regex"], text, re.IGNORECASE)
+        or (employer_context and re.search(qc1["employer_regex"], employer_context, re.IGNORECASE))
+    )
+    if has_year and has_employer:
+        hits.add("qc1")
+    if _qc2_re().search(text):
+        hits.add("qc2")
+    return hits
 
 
 def classify_leaf(item: dict[str, Any], parent_role: dict[str, Any] | None = None) -> LeafStatus:
-    """Classify one achievement, narrative or skill by its sources and text."""
-    text = "\n".join(str(item.get(f) or "") for f in TEXT_FIELDS)
+    """Classify one achievement, narrative, story or skill by its sources and text."""
+    orig_text = "\n".join(str(item.get(f) or "") for f in ORIGINAL_TEXT_FIELDS if item.get(f))
+    rew_text = "\n".join(str(item.get(f) or "") for f in REWRITE_TEXT_FIELDS if item.get(f))
+    text = "\n".join(t for t in (orig_text, rew_text) if t)
+
     statuses = {classify_source(s) for s in lineage_sources(item)}
-    if _blocked_text_re().search(text):
+    if _blocked_text_re().search(orig_text) or _blocked_text_re().search(rew_text):
         status = "block"
     elif not statuses:
         status = "missing_lineage"
@@ -110,21 +134,109 @@ def classify_leaf(item: dict[str, Any], parent_role: dict[str, Any] | None = Non
         order = ("block", "quarantine", "allow")
         status = next(s for s in (reversed(order) if "skill_name" in item else order) if s in statuses)
 
-    qc1 = load_policy()["qc1"]
-    flags = []
-    if (qc1["text_year"] in text and re.search(qc1["employer_regex"], text, re.IGNORECASE)) or (
-        parent_role is not None and _role_conflicts(parent_role)
-    ):
-        flags.append("qc1")
-    if _qc2_re().search(text):
-        flags.append("qc2")
-    return LeafStatus(status, tuple(flags))
+    employer_ctx = " ".join(
+        str(x)
+        for x in (
+            item.get("organisation_context") or "",
+            (parent_role or {}).get("company") or "",
+            (parent_role or {}).get("role") or "",
+        )
+        if x
+    )
+    hit_set = _qc_hits_in_text(orig_text, employer_ctx) | _qc_hits_in_text(rew_text, employer_ctx)
+    if parent_role is not None and _role_conflicts(parent_role):
+        hit_set.add("qc1")
+    flags = tuple(q for q in ("qc1", "qc2") if q in hit_set)
+    return LeafStatus(status, flags)
+
+
+def is_citable_leaf(
+    item: dict[str, Any],
+    parent_role: dict[str, Any] | None = None,
+    *,
+    require_lineage: bool = True,
+) -> bool:
+    """True if a leaf is eligible citable evidence (no block/quarantine/QC/needs_review, no unvetted narratives)."""
+    if item.get("needs_review"):
+        return False
+    # Curated narratives in ksc_curated.json carry vetted=False and are never citable evidence.
+    if item.get("vetted") is False:
+        return False
+    leaf = classify_leaf(item, parent_role)
+    if leaf.qc_flags:
+        return False
+    if leaf.status == "allow":
+        return True
+    if not require_lineage and leaf.status == "missing_lineage" and "source_lineage" not in item:
+        return True
+    return False
 
 
 def is_selectable_leaf(item: dict[str, Any], parent_role: dict[str, Any] | None = None) -> bool:
-    """True if a leaf may be used in drafts. This does not make it citable evidence."""
-    leaf = classify_leaf(item, parent_role)
-    return leaf.status in SELECTABLE_STATUSES and not leaf.qc_flags
+    """Strict citable eligibility: missing lineage, curated narratives and needs_review are never used."""
+    return is_citable_leaf(item, parent_role, require_lineage=True)
+
+
+def eligible_skill_sources(
+    skill: dict[str, Any],
+    eligible_evidence_sources: set[str] | None = None,
+) -> list[str]:
+    """Return only eligible original IDs supporting a skill.
+
+    Filters out block/quarantine sources, and when ``eligible_evidence_sources`` is
+    provided, intersects with citable original sources so non-citable narrative/guide
+    files are never reported as supporting evidence for mixed-source skills.
+    """
+    allowed = [s for s in lineage_sources(skill) if classify_source(s) == "allow"]
+    if eligible_evidence_sources is not None:
+        return [s for s in allowed if s in eligible_evidence_sources]
+    return allowed
+
+
+def count_qc_occurrences(
+    history: dict[str, Any],
+    narratives: dict[str, Any],
+) -> dict[str, Any]:
+    """Count QC1 and QC2 hits across both originals and rewrites before filtering."""
+    totals: Counter[str] = Counter()
+    by_field: dict[str, Counter[str]] = {"original": Counter(), "rewrite": Counter()}
+
+    def scan_item(item: dict[str, Any], parent_role: dict[str, Any] | None = None) -> None:
+        orig_text = "\n".join(str(item.get(f) or "") for f in ORIGINAL_TEXT_FIELDS if item.get(f))
+        rew_text = "\n".join(str(item.get(f) or "") for f in REWRITE_TEXT_FIELDS if item.get(f))
+        employer_ctx = " ".join(
+            str(x)
+            for x in (
+                item.get("organisation_context") or "",
+                (parent_role or {}).get("company") or "",
+                (parent_role or {}).get("role") or "",
+            )
+            if x
+        )
+        role_qc1 = {"qc1"} if (parent_role is not None and _role_conflicts(parent_role)) else set()
+        orig_hits = _qc_hits_in_text(orig_text, employer_ctx) | (role_qc1 if orig_text else set())
+        rew_hits = _qc_hits_in_text(rew_text, employer_ctx) | (role_qc1 if rew_text else set())
+        if role_qc1 and not orig_text and not rew_text:
+            orig_hits |= role_qc1
+        for q in orig_hits:
+            by_field["original"][q] += 1
+            totals[q] += 1
+        for q in rew_hits:
+            by_field["rewrite"][q] += 1
+            totals[q] += 1
+
+    for role in history.get("roles", []):
+        for ach in role.get("achievements", []):
+            scan_item(ach, role)
+    for narrative in narratives.get("narratives", []):
+        scan_item(narrative)
+
+    return {
+        "qc1": totals["qc1"],
+        "qc2": totals["qc2"],
+        "original": {"qc1": by_field["original"]["qc1"], "qc2": by_field["original"]["qc2"]},
+        "rewrite": {"qc1": by_field["rewrite"]["qc1"], "qc2": by_field["rewrite"]["qc2"]},
+    }
 
 
 def _reasons(item: dict[str, Any], parent_role: dict[str, Any] | None = None) -> list[str]:
@@ -141,6 +253,7 @@ def filter_engines(
     """Return filtered copies of the three engines plus counts by reason.
 
     One leaf can count under several reasons. The inputs are never modified.
+    Curated narratives are never eligible factual evidence and are withheld.
     """
     counts: Counter[str] = Counter()
 
@@ -151,7 +264,7 @@ def filter_engines(
             counts.update(_reasons(achievement, role))
             if achievement.get("needs_review"):
                 counts["needs_review"] += 1
-            elif is_selectable_leaf(achievement, role):
+            elif is_citable_leaf(achievement, role, require_lineage=True):
                 kept.append(achievement)
         if kept:
             roles.append({**role, "achievements": kept})
@@ -161,16 +274,29 @@ def filter_engines(
     kept_narratives = []
     for narrative in narratives.get("narratives", []):
         counts.update(_reasons(narrative))
-        if is_selectable_leaf(narrative):
-            kept_narratives.append(narrative)
+        if narrative.get("needs_review"):
+            counts["needs_review"] += 1
+        # Curated narratives in ksc_curated.json are never eligible factual evidence.
+        counts["curated_narrative_excluded"] += 1
+
+    # Count original + rewrite QC hits before filtering so rewrite QC occurrences are included.
+    qc_occurrences = count_qc_occurrences(history, narratives)
+    for qc_key in ("qc1", "qc2"):
+        if qc_occurrences[qc_key]:
+            counts[qc_key] = qc_occurrences[qc_key]
+        else:
+            counts.pop(qc_key, None)
 
     skills = []
     for skill in taxonomy.get("skills_inventory", []):
-        if not is_selectable_leaf(skill):
+        leaf = classify_leaf(skill)
+        if leaf.status != "allow" or leaf.qc_flags:
+            if leaf.status == "missing_lineage":
+                counts["missing_lineage"] += 1
             counts["skills_dropped"] += 1
             continue
-        allowed = [s for s in lineage_sources(skill) if classify_source(s) == "allow"]
-        skills.append({**skill, "source_lineage": allowed})
+        supporting = eligible_skill_sources(skill)
+        skills.append({**skill, "source_lineage": supporting})
 
     return (
         {**history, "roles": roles},
@@ -187,32 +313,51 @@ def audit(
 ) -> dict[str, Any]:
     """Count guard hits per engine. Returns totals only, never text."""
 
-    def tally(reason_lists: list[list[str]]) -> dict[str, int]:
+    def tally(items: list[tuple[dict[str, Any], dict[str, Any] | None]], is_narrative: bool = False) -> dict[str, int]:
+        reason_lists = []
+        for item, parent in items:
+            rs = _reasons(item, parent)
+            if item.get("needs_review"):
+                rs.append("needs_review")
+            if is_narrative:
+                rs.append("curated_narrative_excluded")
+            reason_lists.append(rs)
         counts = Counter(r for reasons in reason_lists for r in reasons)
         return {
             "total": len(reason_lists),
-            "any_exclusion": sum(any(r != "missing_lineage" for r in rs) for rs in reason_lists),
+            "any_exclusion": sum(bool(rs) for rs in reason_lists),
             **dict(sorted(counts.items())),
         }
 
     skills = taxonomy.get("skills_inventory", [])
     kept_history, kept_narratives, kept_taxonomy, _ = filter_engines(history, narratives, taxonomy)
+    ach_tally = tally([(a, r) for r in history.get("roles", []) for a in r.get("achievements", [])])
+    nar_tally = tally([(n, None) for n in narratives.get("narratives", [])], is_narrative=True)
+    block_total = ach_tally.get("block", 0) + nar_tally.get("block", 0)
     return {
-        "achievements": tally(
-            [_reasons(a, r) for r in history.get("roles", []) for a in r.get("achievements", [])]
-        ),
-        "narratives": tally([_reasons(n) for n in narratives.get("narratives", [])]),
+        "achievements": ach_tally,
+        "narratives": nar_tally,
+        "qc_occurrences": count_qc_occurrences(history, narratives),
         "skills": {
             "total": len(skills),
             "with_block_source": sum(
                 any(classify_source(s) == "block" for s in lineage_sources(sk)) for sk in skills
             ),
+            "missing_lineage": sum(not lineage_sources(sk) for sk in skills),
+        },
+        "taxonomy": {
+            "rosetta_stone": len(taxonomy.get("rosetta_stone", {})),
+            "keyword_bank": len(taxonomy.get("keyword_bank", {})),
         },
         "after_filter": {
             "roles": len(kept_history["roles"]),
             "achievements": sum(len(r["achievements"]) for r in kept_history["roles"]),
             "narratives": len(kept_narratives["narratives"]),
             "skills": len(kept_taxonomy["skills_inventory"]),
+        },
+        "non_dry_run_gate": {
+            "block_leaves": block_total,
+            "cleared": block_total == 0,
         },
     }
 

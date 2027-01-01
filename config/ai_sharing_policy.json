@@ -1,44 +1,17 @@
 {
-  "policy_version": "2.0",
+  "policy_version": "2.1",
   "policy_posture": "low_friction",
-  "description": "Low-friction AI sharing policy: user career material, lived-experience advocacy, and application drafts are shared by default with approved targets; third-party/referee contacts and unvetted raw files are shared for an active task only; credentials, gov IDs, financial details, home address, and clinical/legal records are blocked unless explicitly instructed. Export scope is set by export_profiles; automated blocking is enforced by red_block in config/redaction_patterns.json. All approved targets process data externally.",
-  "approved_targets": [
-    "gemini_api",
-    "gemini_cli",
-    "gemini_spark",
-    "gemini_skills",
-    "gemini_ai_studio_private",
-    "claude_api",
-    "claude_code",
-    "claude_desktop",
-    "claude_duet",
-    "openai_api",
-    "chatgpt"
-  ],
+  "description": "Data-tier AI sharing policy: scrubbed career material, application drafts, plans, and advisory/red-team prompts may be shared with any non-blocked AI target (including Perplexity, Gemini, Claude, OpenAI, Vertex, and local models). Enforcement lives in red_block and redact in config/redaction_patterns.json; raw source_docs/, archive/, and full database/*.json dumps remain strictly local.",
+  "blocked_targets": [],
   "export_profiles": {
-    "resume_tailoring": {
-      "included_files": [
-        "database/career_history_enriched.json",
-        "database/skills_and_taxonomy.json"
-      ]
-    },
     "ksc_tailoring": {
-      "included_files": [
-        "database/career_history_enriched.json",
-        "database/ksc_curated.json",
-        "database/skills_and_taxonomy.json",
-        "docs/voice/answer_bank.local.json"
-      ]
+      "scope": "Career stories, curated narratives, and job-application tailoring."
     },
     "application_review_and_drafting": {
-      "requires_active_task": true,
-      "included_files": [
-        "database/career_history_enriched.json",
-        "database/ksc_curated.json",
-        "database/skills_and_taxonomy.json",
-        "docs/voice/answer_bank.local.json",
-        "user_supplied_application_draft"
-      ]
+      "scope": "Application drafts, voice checks, and active review tasks."
+    },
+    "advisory_and_peer_review": {
+      "scope": "Scrubbed plans, code/governance critiques, red-team reviews, and web-assisted research (e.g. Perplexity)."
     }
   },
   "redaction": {
@@ -52,6 +25,6 @@
       "full_home_address",
       "credentials_api_keys_and_tokens"
     ],
-    "guidance": "Automated LLM exports via tools/ai_policy.py strip phone_numbers and email_addresses by default to protect referee/third-party contacts, since regex scanning cannot distinguish applicant vs third-party contacts; applicant contact headers may be shared in manual drafts."
+    "guidance": "Automated exports via tools/ai_policy.py strip contact PII and block Red-tier secrets, numbered government IDs, and financial details. User-initiated manual or CLI reviews (e.g. pwm) follow the same scrubbed-text boundary."
   }
 }
