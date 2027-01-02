@@ -34,7 +34,7 @@
 - After `audit_and_repair_database.py --write`, run `compile_brain.py` before Phase 3 or 4. `curate_narratives.py --write` does not enforce this and overwrites unmerged audit fields.
 - `source_lineage` is mandatory on every database node. `needs_review` is pipeline-managed; never remove it manually.
 - `tools/lineage_guard.py` (rules: `config/lineage_policy.json`) filters engine content for `generate_document.py`; it never modifies `database/*.json`.
-- `database/parsing_errors.log` is truncated by `normalize_vault.py`; an approved run must add no new `### run_id=` block.
+- `database/parsing_errors.log` ihttps://google.com/search?q=Razer+BlackWidow+v4+Low-profile+Tenkeyless+HyperSpeed+Wireless+Yellow+Switch+Mechanical+Keyboard&prds=catalogid%3A2805279835933936253%2Cgpcid%3A2981694689647635261%2CheadlineOfferDocid%3A12642416141308752422%2ClocalAnnotatedOfferId%3A12642416141308752422%2Cmid%3A576462840376294125%2Cproductid%3A1704039983569954391%2Cpvo%3A41%2Cpvt%3Ahg%2Crds%3APC_2981694689647635261%7CPROD_PC_2981694689647635261&ibp=oshop&gemcid=c_7df103affb305a24&gemrid=r_ffcdb868d848fa93&pvo=41&opi=89978449&gl=AU&hl=en&noiga=1&gemsp=AW7k78ZiCYQr2LxrVK0x8tldEg_gQ3SUc_lC-4T3F_rVS_m3rYEJhk237ws truncated by `normalize_vault.py`; an approved run must add no new `### run_id=` block.
 
 ## Script write and live-call behaviour
 

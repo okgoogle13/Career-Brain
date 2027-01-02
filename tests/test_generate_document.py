@@ -421,6 +421,7 @@ class BulletSelectionTests(unittest.TestCase):
     def test_history_bullets_with_disclosure_are_not_emitted(self):
         role = {"achievements": [
             {"raw_text": "Used my lived experience to run peer groups.", "needs_review": False},
+            {"raw_text": "Ran groups for 30 clients, drawing on deep personal understanding.", "needs_review": False},
             {"raw_text": "Ran fortnightly groups for 20 clients.", "needs_review": False},
         ]}
         self.assertEqual(select_bullets(role, {}), ["Ran fortnightly groups for 20 clients."])
@@ -1769,6 +1770,8 @@ class LineageGuardWiringTests(unittest.TestCase):
                 *self.HISTORY["roles"],
                 {"company": "No Lineage Org", "role": "Worker", "start_date": "Jan 2021", "end_date": "Dec 2021",
                  "achievements": [{"raw_text": "Supported housing clients without lineage", "domain_tags": ["housing"]}]},
+                {"company": "Example Housing", "role": "Worker", "start_date": "Jan 2021", "end_date": "Dec 2021",
+                 "achievements": [_leaf("Used lived experience to support housing clients")]},
             ]
         }
         evidence = _extract_grounding_evidence(history_with_missing, ["housing"])
@@ -2113,7 +2116,7 @@ class LineageGuardWiringTests(unittest.TestCase):
     def test_application_id_is_required_unless_scope_disabled(self):
         with tempfile.TemporaryDirectory() as d:
             tmp = Path(d)
-            for sid in ("S6", "S7", "S23"):
+            for sid in ("S6", "S7", "S8", "S23"):
                 self.assertEqual(self._run_application(tmp, sid),
                                  ([{"id": sid, "reason": "application_id_required"}], []))
             self.assertEqual(self._run_application(tmp, "S7", enabled=False), ([], []))

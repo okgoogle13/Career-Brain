@@ -26,6 +26,9 @@ import engine_io
 
 # ─── Paths ────────────────────────────────────────────────────────────────────────────
 BASE    = Path(__file__).parent.parent  # project root
+if str(BASE / "tools") not in sys.path:
+    sys.path.insert(0, str(BASE / "tools"))
+from lineage_guard import classify_source
 VAULT   = BASE / "processed"
 OUTPUT  = BASE / "database"
 OUTPUT.mkdir(parents=True, exist_ok=True)
@@ -943,13 +946,28 @@ def compile_taxonomy(vault_files: list[Path]) -> TaxonomyDB:
 # SECTION 6: MAIN
 # ════════════════════════════════════════════════════════════════════════════
 
+def _filter_vault_files(vault_files: list[Path]) -> list[Path]:
+    """Exclude blocked-lineage files before compilation."""
+    kept = []
+    skipped = 0
+    for path in vault_files:
+        if classify_source(path.name) == "block":
+            skipped += 1
+            log.info(f"  SKIP (blocked lineage): {path.name}")
+            continue
+        kept.append(path)
+    if skipped:
+        log.info(f"Skipped {skipped} blocked-lineage vault file(s)")
+    return kept
+
+
 def main():
     log.info("=" * 60)
     log.info("CAREER BRAIN — PHASE 2: SEMANTIC COMPILATION")
     log.info(f"Started: {datetime.now().isoformat()}")
     log.info("=" * 60)
 
-    vault_files = sorted(VAULT.glob("*.txt"))
+    vault_files = _filter_vault_files(sorted(VAULT.glob("*.txt")))
     if not vault_files:
         log.error("Vault is empty! Run normalize_vault.py first.")
         sys.exit(1)
@@ -964,7 +982,7 @@ def main():
 
 
 def _compile(rid: str) -> bool:
-    vault_files = sorted(VAULT.glob("*.txt"))
+    vault_files = _filter_vault_files(sorted(VAULT.glob("*.txt")))
     engine_io.backup([OUTPUT / n for n in ("career_history.json", "ksc_and_narratives.json", "skills_and_taxonomy.json")])
 
     # ── PILLAR 1 ────────────────────────────────────────────────────────────

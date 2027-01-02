@@ -150,20 +150,39 @@ def classify_leaf(item: dict[str, Any], parent_role: dict[str, Any] | None = Non
     return LeafStatus(status, flags)
 
 
+def contradicts_confirmed(item: dict[str, Any], parent_role: dict[str, Any] | None = None) -> bool:
+    """True if a history bullet matches a ``contradicted_claims`` rule in the policy."""
+    role = parent_role or {}
+    company = (role.get("company") or "").strip()
+    end = _month_index(role.get("end_date"))
+    texts = [str(item[f]) for f in TEXT_FIELDS if item.get(f)]
+    for claim in load_policy()["contradicted_claims"]:
+        if "employer_regex" in claim and not re.search(claim["employer_regex"], company, re.IGNORECASE):
+            continue
+        if "role_end_after" in claim and (end is None or end <= _month_index(claim["role_end_after"])):
+            continue
+        for text in texts:
+            if re.search(claim["pattern"], text, re.IGNORECASE) and not (
+                "unless" in claim and re.search(claim["unless"], text, re.IGNORECASE)
+            ):
+                return True
+    return False
+
+
 def is_citable_leaf(
     item: dict[str, Any],
     parent_role: dict[str, Any] | None = None,
     *,
     require_lineage: bool = True,
 ) -> bool:
-    """True if a leaf is eligible citable evidence (no block/quarantine/QC/needs_review, no unvetted narratives)."""
+    """True if a leaf is eligible citable evidence (no block/quarantine/QC/needs_review/contradicted claim, no unvetted narratives)."""
     if item.get("needs_review"):
         return False
     # Curated narratives in ksc_curated.json carry vetted=False and are never citable evidence.
     if item.get("vetted") is False:
         return False
     leaf = classify_leaf(item, parent_role)
-    if leaf.qc_flags:
+    if leaf.qc_flags or contradicts_confirmed(item, parent_role):
         return False
     if leaf.status == "allow":
         return True
@@ -262,6 +281,8 @@ def filter_engines(
         kept = []
         for achievement in role.get("achievements", []):
             counts.update(_reasons(achievement, role))
+            if contradicts_confirmed(achievement, role):
+                counts["contradicts_confirmed"] += 1
             if achievement.get("needs_review"):
                 counts["needs_review"] += 1
             elif is_citable_leaf(achievement, role, require_lineage=True):
@@ -319,6 +340,8 @@ def audit(
             rs = _reasons(item, parent)
             if item.get("needs_review"):
                 rs.append("needs_review")
+            if not is_narrative and contradicts_confirmed(item, parent):
+                rs.append("contradicts_confirmed")
             if is_narrative:
                 rs.append("curated_narrative_excluded")
             reason_lists.append(rs)

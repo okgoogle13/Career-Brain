@@ -275,7 +275,7 @@ def _clean_text(value: Any) -> str:
 
 
 _HISTORY_DISCLOSURE_RE = re.compile(
-    r"\b(?:lived|living) experience\b|\bpersonal experience\b|\bqueer\b|\bmy own\b",
+    r"\b(?:lived|living) experience\b|\bpersonal (?:experience|understanding)\b|\bqueer\b|\bmy own\b",
     re.I,
 )
 
@@ -952,7 +952,7 @@ def _extract_grounding_evidence(
             if not is_citable_leaf(ach, role, require_lineage=True):
                 continue
             text = _clean_text(ach.get("raw_text", ""))
-            if not text:
+            if not text or has_history_disclosure(text):
                 continue
             tags = [t.lower().replace("_", " ") for t in ach.get("domain_tags", []) if isinstance(t, str)]
             match_count = sum(1 for c in competencies if c in " ".join(tags))

@@ -58,6 +58,9 @@ if ANTIWORD is None:
 
 # ─── Paths ────────────────────────────────────────────────────────────────────────────────
 BASE          = Path(__file__).parent.parent  # project root
+if str(BASE / "tools") not in sys.path:
+    sys.path.insert(0, str(BASE / "tools"))
+from lineage_guard import classify_source
 RAW_DOCS      = BASE / "source_docs"
 VAULT         = BASE / "processed"
 OUTPUT        = BASE / "database"
@@ -242,6 +245,11 @@ def process_directory(src_dir: Path, category: str, seen_hashes: dict) -> dict:
 
     for f in files:
         if not f.is_file():
+            continue
+
+        if classify_source(f.name) == "block":
+            log.info(f"  SKIP (blocked lineage): {f.name}")
+            stats["skipped_blocked"] = stats.get("skipped_blocked", 0) + 1
             continue
 
         ext = f.suffix.lower()

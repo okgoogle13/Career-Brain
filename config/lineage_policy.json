@@ -29,6 +29,33 @@
     ]
   },
   "qc2_regex": ["\\bover 400\\b", "\\bfour hundred\\b", "\\b400\\+"],
+  "contradicted_claims_note": "History bullets that contradict a confirmed fact. A claim fires when pattern matches, unless does not, and any employer_regex / role_end_after limit holds for the parent role.",
+  "contradicted_claims": [
+    {
+      "id": "S21_portfolio_ownership",
+      "pattern": "\\bmanaged\\s+(?:a\\s+|the\\s+)?portfolio\\b"
+    },
+    {
+      "id": "S11_student_count",
+      "pattern": "\\b(?:36|thirty[- ]six)\\s+(?:\\w+\\s+){0,2}students\\b"
+    },
+    {
+      "id": "S11_managed_project",
+      "pattern": "\\bmanaged\\s+the\\s+(?:international\\s+students?\\b[^.]{0,30})?project\\b",
+      "employer_regex": "headspace|^unknown$|^$"
+    },
+    {
+      "id": "S10_team_total",
+      "pattern": "\\b(?:delivered|distributed)\\b[^.]{0,20}\\b(?:2,?\\s?000|two\\s+thousand)\\b",
+      "unless": "\\b(?:team|we)\\b"
+    },
+    {
+      "id": "QC1_unnamed_finance_role",
+      "pattern": "\\bbank(?:s|ing|er|ers)?\\b|\\bbusiness analyst\\b",
+      "employer_regex": "^unknown$|^$",
+      "role_end_after": "Aug 2017"
+    }
+  ],
   "story_rules": {
     "max_auto_disclosure_tier": 0,
     "excluded_ids": ["S23", "S24"],
@@ -36,7 +63,7 @@
     "application_scope": {
       "enabled": true,
       "ledger_root": "scratch/applications",
-      "require_application_id_for": ["S6", "S7", "S23"],
+      "require_application_id_for": ["S6", "S7", "S8", "S23"],
       "fail_closed_without_application_id": true
     },
     "cross_document_rules": {

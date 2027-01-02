@@ -7,6 +7,7 @@ import pytest
 from lineage_guard import (
     audit,
     classify_leaf,
+    contradicts_confirmed,
     count_qc_occurrences,
     eligible_skill_sources,
     filter_engines,
@@ -127,6 +128,35 @@ def test_qc1_role_timeline(company, role, start, end, flagged):
     assert ("qc1" in classify_leaf(leaf(), parent).qc_flags) is flagged
 
 
+@pytest.mark.parametrize("text, company, end, withheld", [
+    ("Managed portfolio of 100 small business clients", "NAB", "Dec 2010", True),
+    ("Managed a portfolio of 100 clients", "NAB", "Dec 2010", True),
+    ("Supported my manager in managing a portfolio of 100 clients", "NAB", "Dec 2010", False),
+    ("Ran six focus groups with 36 international students", "Headspace", "Nov 2024", True),
+    ("Led focus groups with thirty-six students", "Headspace", "Nov 2024", True),
+    ("Ran six focus groups with 20 former international students", "Headspace", "Nov 2024", False),
+    ("Managed the International Students Experience Project", "Headspace", "Nov 2024", True),
+    ("Managed the project", "Example Org", "Nov 2024", False),
+    ("Contributed to the International Students Experience Project", "Headspace", "Nov 2024", False),
+    ("Distributed more than 2, 000 food packs", "Example Health", "Sep 2020", True),
+    ("Delivered over two thousand care packages", "Example Health", "Sep 2020", True),
+    ("Our team delivered over 2000 packages", "Example Health", "Sep 2020", False),
+    ("Senior Business Analyst with 7 years in banking", "Unknown", "2024", True),
+    ("Senior Business Analyst with 7 years in banking", None, "2024", True),
+    ("Created banker training materials", "Unknown", "Feb 2014", False),
+    ("Created banker training materials", "Unknown", "Unknown", False),
+    ("Senior Business Analyst in private banking", "Coutts", "Aug 2017", False),
+])
+def test_contradicted_claims_are_withheld(text, company, end, withheld):
+    role = {"company": company, "role": "Worker", "start_date": "Jan 2009", "end_date": end}
+    for item in (leaf(text), leaf("Clean raw", suggested_rewrite=text)):
+        assert contradicts_confirmed(item, role) is withheld
+        assert is_selectable_leaf(item, role) is not withheld
+    history, _, _, counts = filter_engines({"roles": [{**role, "achievements": [leaf(text), leaf("Good")]}]}, {}, {})
+    assert len(history["roles"][0]["achievements"]) == (1 if withheld else 2)
+    assert counts.get("contradicts_confirmed", 0) == int(withheld)
+
+
 def test_filter_engines_copies_and_drops_empty_roles_and_curated_narratives():
     engines = (
         {"roles": [
@@ -174,3 +204,34 @@ def test_audit_reports_counts_and_gate_without_text():
         {"narratives": []}, {"skills_inventory": []},
     )
     assert clean["non_dry_run_gate"] == {"block_leaves": 0, "cleared": True}
+
+
+def test_pipeline_ingestion_skips_blocked_lineage(tmp_path):
+    import sys
+    from pathlib import Path
+    pipeline_dir = str(Path(__file__).resolve().parent.parent / "pipeline")
+    if pipeline_dir not in sys.path:
+        sys.path.insert(0, pipeline_dir)
+    import compile_brain
+    import normalize_vault
+
+    blocked = tmp_path / "Kassies_Resume.txt"
+    clean = tmp_path / "Own_Resume.txt"
+    blocked.write_text("Third-party content " * 10, encoding="utf-8")
+    clean.write_text("Own career content demonstrating community support experience. " * 5, encoding="utf-8")
+
+    filtered = compile_brain._filter_vault_files([blocked, clean])
+    assert filtered == [clean]
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    orig_vault = normalize_vault.VAULT
+    try:
+        normalize_vault.VAULT = out_dir
+        stats = normalize_vault.process_directory(tmp_path, "resumes", {})
+    finally:
+        normalize_vault.VAULT = orig_vault
+
+    assert stats["skipped_blocked"] == 1
+    assert stats["processed"] == 1
+    assert [p.name for p in out_dir.iterdir()] == ["resumes__Own_Resume.txt"]
